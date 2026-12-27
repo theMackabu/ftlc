@@ -1384,8 +1384,9 @@ class FuncGen : public FuncAlloc<FuncGen> {
             switch (i->op) {
                 case Op::Add:
                 case Op::Sub: {
+                    if (v == INT64_MIN) break;  // neither sign fits, and -v would overflow
                     if (i->op == Op::Sub) v = -v;
-                    if (v == INT64_MIN || (!add_imm_ok(v) && !add_imm_ok(-v))) break;
+                    if (!add_imm_ok(v) && !add_imm_ok(-v)) break;
                     u32 rx = Rn(x, S0);
                     bool neg = !add_imm_ok(v);
                     u64 a = u64(neg ? -v : v);
