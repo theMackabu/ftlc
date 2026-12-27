@@ -2802,7 +2802,7 @@ void link_again(const Ftl::Program& prog, const Vec<Ftl::IR::UndefinedUse>& unde
     errno = ENOSYS;
 #else
     setenv("FTLC_LINK_AGAIN", "1", 1);
-    execv("/proc/self/exe", argv.data());
+    execv(Ftl::executable_path().c_str(), argv.data());
     execvp(main_argv[0], argv.data());
 #endif
     Ftl::diag_note("an archive member the link left out defines '%s', but the link could not run again with it: %s",
