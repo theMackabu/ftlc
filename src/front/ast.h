@@ -755,6 +755,7 @@ struct Program {
     };
     Vec<WeakInit> weak_inits;
     Vec<String>* strings = nullptr;
+    UnorderedSet<const Stmt*> deferred_labels;
     UnorderedMap<const Func*, u32> fn_align;
     UnorderedMap<const Func*, u64> fn_isa;
     UnorderedMap<const Func*, u64> fn_low_isa;

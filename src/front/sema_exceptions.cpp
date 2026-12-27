@@ -97,6 +97,7 @@ Expr* Parser::exc_destroys(usize from, usize to, usize* pieces) {
     usize added = 0;
     auto add = [&](Expr* d) { seq = comma(seq, d), ++added; };
     for (usize i = min(to, live_.size()); i-- > from;) {
+        if (live_[i].deferred) continue;
         if (live_[i].release) {
             if (Expr* d = new_release(new_releases_[live_[i].release - 1])) add(d);
             continue;
