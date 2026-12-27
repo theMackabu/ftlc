@@ -4198,9 +4198,15 @@ class Parser : TokenCursor, ParseState, SoftState {
         Var* count = nullptr;
         u32 release = 0;
         bool sub = false;
+        bool in_defer = false;
         Var* vb_cond = nullptr;
         Var* unless = nullptr;
         Var* after_temp = nullptr;
+        Stmt* deferred = nullptr;
+
+        bool same_scope(const LiveObj& other) const {
+            return v == other.v && cleanup == other.cleanup && deferred == other.deferred && in_defer == other.in_defer;
+        }
     };
     struct NewRelease {
         Type* t;
@@ -4234,6 +4240,12 @@ class Parser : TokenCursor, ParseState, SoftState {
         usize exc_boundary;
 #endif
     };
+    bool defer_enabled() const {
+        return !cxx() && !in_runtime() && tu_count_ < parse_setup.defer_ts.size() && parse_setup.defer_ts[tu_count_];
+    }
+    Stmt* direct_goto(Stmt* s);
+    void check_defer_jumps();
+    UnorderedMap<Func*, Vec<Pair<SrcLoc, Stmt*>>> indirect_gotos_;
     UnorderedMap<Func*, UnorderedMap<u32, Vec<GotoSite>>> pending_gotos_;
     UnorderedMap<Func*, UnorderedMap<u32, Vec<LiveObj>>> label_live_;
     Vec<u32> body_labels_;

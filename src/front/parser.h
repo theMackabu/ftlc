@@ -28,6 +28,7 @@ struct ParseSetup {
 #if FTLC_CUDA
     const Vec<u8>* unit_cuda = nullptr;
 #endif
+    Vec<u8> defer_ts;
     usize c_lib_begin = 0, c_lib_end = 0;
     bool main_optional = false;
 };

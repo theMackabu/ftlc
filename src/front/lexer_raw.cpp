@@ -1218,6 +1218,17 @@ struct RawLexer {
             define_line(at, "_setjmp setjmp");
             define_line(at, "_longjmp longjmp");
         }
+        if (h == "stddefer.h" && c) {
+            // Keep the header conditional on the current translation unit.
+            define_line(at, "__STDC_DEFER_TS25755__", "ifdef");
+            define_line(at, "__STDC_VERSION_STDDEFER_H__", "ifndef");
+            define_line(at, "__STDC_VERSION_STDDEFER_H__ 202602");
+            toks.back().suffix = SufLong;
+            define_line(at, "defer _Defer");
+            define_line(at, "", "endif");
+            define_line(at, "", "endif");
+            return;
+        }
         if (h == "stdbool.h" && c && c_before_c23) {
             define_line(at, "bool _Bool");
             define_line(at, "true 1");
@@ -1264,14 +1275,14 @@ struct RawLexer {
             }
     }
 
-    void define_line(const Token& at, StringView text) {
+    void define_line(const Token& at, StringView text, StringView directive = "define") {
         Token x = at;
         x.kind = Tok::Hash;
         x.line_start = true;
         toks.push_back(x);
         x.line_start = false;
         x.kind = Tok::Ident;
-        x.sym = intern_name("define");
+        x.sym = intern_name(directive);
         x.col = at.col + 1;
         toks.push_back(x);
         for (usize k = 0; k < text.size();) {

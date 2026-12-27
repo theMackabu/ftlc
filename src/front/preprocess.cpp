@@ -414,7 +414,7 @@ static constexpr HeaderInt arch_header_ints[] = {{"FE_INVALID", 1}, {"FE_DIVBYZE
 static bool known_system_header(StringView name) {
     static constexpr StringView hdrs[] = {"assert.h", "complex.h", "ctype.h", "errno.h", "fenv.h", "float.h",
         "inttypes.h", "iso646.h", "limits.h", "locale.h", "math.h", "setjmp.h", "signal.h", "stdalign.h", "stdarg.h",
-        "stdatomic.h", "stdbit.h", "stdbool.h", "stdckdint.h", "stddef.h", "stdint.h", "stdio.h", "stdlib.h",
+        "stdatomic.h", "stdbit.h", "stdbool.h", "stdckdint.h", "stddefer.h", "stddef.h", "stdint.h", "stdio.h", "stdlib.h",
         "stdnoreturn.h", "string.h", "tgmath.h", "threads.h", "time.h", "uchar.h", "wchar.h", "wctype.h", "unistd.h",
         "strings.h", "alloca.h", "fcntl.h", "dirent.h", "pthread.h", "sched.h", "semaphore.h", "spawn.h", "poll.h",
         "termios.h", "dlfcn.h", "malloc.h", "memory.h", "endian.h", "byteswap.h", "getopt.h", "libgen.h", "fnmatch.h",

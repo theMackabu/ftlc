@@ -8597,6 +8597,7 @@ Stmt* Parser::function_block(u32 fn_depth) {
                 StringView n = interner().name(l);
                 error(at, "label '{}' used but not defined", n);
             }
+        if (!indirect_gotos_.empty()) check_defer_jumps();
         if (diag_error_events() != diag_errs) fn_->body_errors = true;
         finish_function_warnings(fn_, b, diag_body_start, diag_errs);
     }

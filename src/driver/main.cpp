@@ -297,6 +297,7 @@ struct Options {
     bool strip = false;
     bool c_before_c23 = false;
     bool gnu89_inline = false;
+    bool defer_ts = false;
     bool compile_only = false;
     bool syntax_only = false;
     u8 test_crash = 0;
@@ -471,6 +472,7 @@ constexpr Pair<const char*, const char*> help_topics[] = {
      "-fstrict-std\tgive libstdc++'s hash values and glibc's random\n"
      "\tnumber sequence (the standard leaves both open)\n"
      "-fno-gnuc-macros\tdo not define __GNUC__ and the other GCC macros\n"
+     "-fdefer-ts\tenable C _Defer and <stddefer.h> (TS 25755)\n"
      "-fcontracts\tC++26 contracts (experimental)\n"
      "-pthread\tdefine _REENTRANT (threads need nothing else)\n"},
     {"warnings",
@@ -1205,7 +1207,7 @@ Options parse_args(int argc, char** argv) {
                  || f_switch("delete-null-pointer-checks", o.link.delete_null_checks) || f_switch("wrapv", o.link.wrapv)
                  || f_switch("strict-overflow", o.link.wrapv, false) || f_switch("rounding-math", o.link.rounding_math)
                  || f_switch("unsigned-char", o.link.unsigned_char) || f_switch("signed-char", o.link.unsigned_char, false)
-                 || f_switch("gnu89-inline", o.gnu89_inline)
+                 || f_switch("gnu89-inline", o.gnu89_inline) || f_switch("defer-ts", o.defer_ts)
                  || f_switch("common", o.link.common)) {
         } else if (a == "-fstack-protector" || a == "-fstack-protector-strong" || a == "-fstack-protector-all"
                    || a == "-fno-stack-protector") {
@@ -2201,7 +2203,7 @@ struct Unit {
     Vec<Pair<String, String>> macro_prefix_map;
     Vec<String> headers;
     String defs, undefs;
-    bool c_before_c23 = false, gnu89_inline = false, zmm = false;
+    bool c_before_c23 = false, gnu89_inline = false, zmm = false, defer_ts = false;
     u8 contracts = 0;
     u32 quote_count = 0;
     int opt_level = 0;
@@ -2431,6 +2433,9 @@ String absolute_spelling(const String& p) {
 #include "cuda/driver/unit.cpp"
 #endif
 #endif
+
+constexpr const char* defer_predef = "#define __STDC_DEFER_TS25755__ 1\n";
+
 Unit unit_from_source(const Options& opt, const char* path, const Vec<String>* dirs = nullptr, usize k = 0) {
     Unit u;
     StringView in(path);
@@ -2445,6 +2450,8 @@ Unit unit_from_source(const Options& opt, const char* path, const Vec<String>* d
     u.quote_count = opt.quote_count;
     Options::Lang lang = input_lang(opt, in, k);
     u.cxx = lang == Options::Lang::Cxx;
+    u.defer_ts = opt.defer_ts && lang == Options::Lang::C;
+    if (u.defer_ts) u.predefs.insert(0, defer_predef);
     if (lang >= Options::Lang::Asm)
         u.src = asm_as_c(lang == Options::Lang::Asm ? u.src
                                                     : asm_main_lines(asm_preprocess(opt, path, u.src, true), path));
@@ -2489,6 +2496,7 @@ String serialize_unit(const Unit& u) {
 #if FTLC_CUDA
     if (u.cxx_std) put_field(out, "std", std::to_string(u.cxx_std));
 #endif
+    if (u.defer_ts) put_field(out, "defer-ts", "1");
     if (u.contracts) put_field(out, "contracts", std::to_string(u.contracts));
     for (const LinkFlagField& f : link_flag_fields)
         if (u.link.*f.flag != LinkFlags{}.*f.flag) put_field(out, f.key, u.link.*f.flag != f.inverted ? "1" : "0");
@@ -2547,6 +2555,7 @@ bool deserialize_unit(StringView in, Unit& u) {
 #if FTLC_CUDA
         else if (key == "std") u.cxx_std = std::atoi(v.c_str());
 #endif
+        else if (key == "defer-ts") u.defer_ts = v == "1";
         else if (key == "contracts") u.contracts = u8(std::atoi(v.c_str()));
         else if (auto f = std::ranges::find(link_flag_fields, key, &LinkFlagField::key); f != std::end(link_flag_fields))
             u.link.*f->flag = (v == "1") != f->inverted;
@@ -3510,6 +3519,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
 #else
     Vec<u8> unit_langs, unit_common, unit_contracts;
 #endif
+    parse_setup.defer_ts.clear();
     String main_text;
     bool hygiene = false;
     bool every_header = false;
@@ -3553,6 +3563,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
 #if FTLC_CUDA
             if (FTLC_CUDA) add_file_key(u.path), unit_cuda.push_back(cuda_file(u));
 #endif
+            parse_setup.defer_ts.push_back(u.defer_ts);
             cxx |= u.cxx;
             if (!opt.level_given) opt.opt_level = max(opt.opt_level, u.opt_level);
             u.scan = scan_text(u.src, false);
@@ -3613,6 +3624,8 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         parse_setup.foreign_lines = &foreign_main_lines;
     } else {
         cxx = input_lang(opt, opt.input) == Options::Lang::Cxx;
+        parse_setup.defer_ts.push_back(opt.defer_ts && !cxx);
+        if (opt.defer_ts && !cxx) opt.predefs.insert(0, defer_predef);
         if (opt.strict_ansi & (cxx ? 2 : 1)) opt.predefs.insert(0, "#define __STRICT_ANSI__ 1\n");
         String head = opt.predefs, isa_lines;
         const u64 head_isa = opt.isa;

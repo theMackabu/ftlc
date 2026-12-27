@@ -65,12 +65,41 @@ with `-c` there is nothing to write.
 ## Language and target
 
 ```sh
+ftlc -fdefer-ts main.c         # C _Defer and the defer macro in <stddefer.h>
 ftlc -std=c17 main.c                    # C standard (default gnu23)
 ftlc -std=c++26 main.cpp                # C++ is C++23; c++26 adds contracts
 ftlc -I inc -D NAME=1 main.c            # headers from inc; define NAME as 1
 ftlc -march=x86-64 main.c               # any x86-64 CPU (default: haswell)
 ftlc -fsanitize=undefined main.c        # check for undefined behavior at run time
 ```
+
+### Deferred statements in C
+
+Use `-fdefer-ts` to enable `_Defer`. Including `<stddefer.h>` also defines `defer`.
+The option is off by default. Use `-fno-defer-ts` to turn it off again.
+The setting is recorded per C translation unit, including when using `-c`.
+
+```c
+#include <stddefer.h>
+#include <stdio.h>
+
+int first_byte(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return EOF;
+    defer fclose(f);
+    return fgetc(f);
+}
+```
+
+The deferred statement uses the values in scope when it runs. The return
+value is computed first. Exiting a scope by falling through, returning,
+breaking, continuing or a direct goto runs its deferred statements in
+reverse order. A deferred block can contain more deferred statements.
+
+A jump cannot enter a deferred body, bypass registration or leave a
+deferred body. FTLC also rejects indirect gotos inside a deferred body
+or whose possible targets cross a defer boundary. Nonlocal exits such
+as `longjmp` do not run deferred statements.
 
 ## Warnings and diagnostics
 

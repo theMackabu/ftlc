@@ -2291,9 +2291,16 @@ void Parser::c_names() {
         name[u8(k)] = 1;
     name[u8(Tok::KwNullptr)] = name[u8(Tok::KwConstexpr)] = c17;
     for (Tok k : {Tok::KwBool, Tok::KwTrue, Tok::KwFalse}) name[u8(k)] = c17 && !stdbool;
+    usize unit = 0;
+    const u32 defer = u32(interner().find("_Defer"));
     for (usize i = user_start_; i < prog_end_; ++i) {
         Token& t = toks_[i];
         if (t.kind == Tok::Ident) {
+            if (t.sym == sym_tu_end_) ++unit;
+            if (t.sym == defer && unit < parse_setup.defer_ts.size() && parse_setup.defer_ts[unit]) {
+                t.kind = Tok::KwDefer;
+                continue;
+            }
             if (t.sym == sym_tls && tls_kw && !(unit_langs_ && lang_at(i))) t.sym = sym_tls_kw;
             continue;
         }

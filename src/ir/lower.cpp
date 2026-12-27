@@ -1642,7 +1642,16 @@ class Lowerer {
         }
         switch (s->kind) {
             case StmtKind::Block:
-                for (Stmt* c : s->clist()) stmt(c);
+                // A deferred body can be emitted at several exits. A goto
+                // inside it must find the label in this particular copy.
+                if (!prog_.deferred_labels.empty() && prog_.deferred_labels.contains(s)) [[unlikely]] {
+                    auto outer = std::move(labels_);
+                    labels_.clear();
+                    for (Stmt* c : s->clist()) stmt(c);
+                    labels_ = std::move(outer);
+                } else {
+                    for (Stmt* c : s->clist()) stmt(c);
+                }
                 break;
             case StmtKind::Empty: break;
 #if FTLC_CUDA

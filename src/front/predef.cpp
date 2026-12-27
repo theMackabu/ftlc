@@ -23,7 +23,7 @@ static const char* token_names[] = {
 #define X(name, text) text,
     FTL_KEYWORDS(X)
 #undef X
-    "#embed data", "literal",
+    "#embed data", "literal", "_Defer",
 };
 
 static_assert(sizeof token_names / sizeof *token_names == usize(Tok::Count));
