@@ -28,6 +28,24 @@ build/stage2 $flags $memo -Isrc -Ibuild/gen src/unity.cpp -static -o build/stage
 compiler with GCC 14 or later: `g++ -std=c++23 -O0 -w -Isrc -Ibuild/gen src/unity.cpp -static -o build/stage0`
 (and `mkembed`, `mkimage` with g++ the same way), then use `build/stage0` for stage 1.
 
+### Bootstrapping on arm64 Linux
+
+For a native arm64 bootstrap without an installed FTLC, use signed plain
+`char` for all three host tools. Generate the arm64 Linux runtime image
+before compiling the first compiler.
+
+```sh
+gen=build/gen/a64-linux
+mkdir -p "$gen"
+flags="-std=c++23 -fsigned-char -DFTL_ARCH_A64 -DFTL_OS_LINUX -Isrc -I$gen"
+g++ $flags -O0 -w src/tools/mkembed.cpp -o build/mkembed
+build/mkembed src "$gen" a64-linux
+g++ $flags -O0 -w src/tools/mkimage.cpp -o build/mkimage
+build/mkimage "$gen/libimage.bin" "$gen/libimage_embed.cpp"
+g++ $flags -O0 -w src/unity.cpp -o build/stage0
+build/stage0 $flags -O3 -w src/unity.cpp -o build/stage1
+```
+
 ## Other targets
 
 Targets: `x64-linux`, `a64-linux`, `a64-macos`, `x64-windows`, `wasm64-wasi`, `wasm32-wasi`. For example

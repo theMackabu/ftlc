@@ -285,13 +285,22 @@ void TaskQueue::run(DeferredTask& t) {
     item_done();
     if (failed && outer) longjmp(*outer, 1);
 }
+// FTLC maps its pause intrinsic to the host instruction. A native
+// AArch64 GCC or Clang bootstrap has no x86 intrinsics.
+static inline void spin_pause() {
+#if defined(__aarch64__) && !defined(__FTLC__)
+    __asm__ volatile("yield");
+#else
+    __builtin_ia32_pause();
+#endif
+}
 void TaskQueue::wait(DeferredTask* t) {
     if (!t || t->state.load(std::memory_order_acquire) == 2) return;
     u8 queued = 0;
     if (t->state.compare_exchange_strong(queued, 1, std::memory_order_acquire)) return run(*t);
     for (int k = 0; k < 2000; ++k) {
         if (t->state.load(std::memory_order_acquire) == 2) return;
-        __builtin_ia32_pause();
+        spin_pause();
     }
     std::unique_lock<Mutex> lock(mu_);
     waiting_.fetch_add(1, std::memory_order_seq_cst);
@@ -324,7 +333,7 @@ void TaskQueue::help() {
                  k < 4000 && next_.load(std::memory_order_acquire) >= published_.load(std::memory_order_acquire)
                  && pending_.load(std::memory_order_acquire) != 0;
                  ++k)
-                __builtin_ia32_pause();
+                spin_pause();
             spinning_.fetch_sub(1, std::memory_order_acq_rel);
             continue;
         }
