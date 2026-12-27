@@ -341,7 +341,9 @@ class LinearScan {
         for (i32 r = 0; r < 64; ++r)
             if ((crossing >> r & 1) && reg_cost[r] < preserved_cost) gain += preserved_cost - reg_cost[r];
         bool spilled_gain = false;
-        if (cfg_.whole_costs) {
+        // At -O0 local_scan can fall back to linear scan with no SplitInfo.
+        // loss_of needs the split data to price a whole interval.
+        if (cfg_.whole_costs && cfg_.split) {
             f32 lost = 0;
             for (i32 v : spilled_)
                 if (ivs_[v].allowed & ~cfg_.clobber_mask) lost += loss_of(v);
