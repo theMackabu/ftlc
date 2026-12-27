@@ -30,14 +30,14 @@ struct DataFix {
     bool is_string;
     RelocKind kind;
 };
-void mov_addr(A64Asm& a, Vec<DataFix>& fixes, u32 r, i32 index, bool is_string, bool tls) {
+void mov_addr(A64Asm& a, Vec<DataFix>& fixes, u32 r, i32 index, bool is_string, bool tls, i64 addend = 0) {
     if (target_os_macos && !tls) {
-        fixes.push_back({u32(a.pos()), index, 0, is_string, RelocKind::A64AdrPage21});
+        fixes.push_back({u32(a.pos()), index, addend, is_string, RelocKind::A64AdrPage21});
         a.ins(0x90000000u | r);
-        fixes.push_back({u32(a.pos()), index, 0, is_string, RelocKind::A64Lo12});
+        fixes.push_back({u32(a.pos()), index, addend, is_string, RelocKind::A64Lo12});
         return a.ins(add_imm(1, r, r, 0));
     }
-    fixes.push_back({u32(a.pos()), index, 0, is_string, tls ? RelocKind::A64MovTpOff32 : RelocKind::A64MovAbs32});
+    fixes.push_back({u32(a.pos()), index, addend, is_string, tls ? RelocKind::A64MovTpOff32 : RelocKind::A64MovAbs32});
     a.ins(movz(1, r, 0));
     a.ins(movk(1, r, 0, 1));
 }
@@ -113,7 +113,10 @@ class FuncGen : public FuncAlloc<FuncGen> {
         i32 block;
         u32 word;
         u8 bits;
+        i32 branch = -1;
     };
+    Vec<u8> far_;
+    i32 branches_ = 0;
     const Module& mod_;
     FuncCode& out_;
     A64Asm& a_;
@@ -133,7 +136,6 @@ class FuncGen : public FuncAlloc<FuncGen> {
     bool may_tail_ = false;
     bool facts_ = false, has_call_ = false, needs_fp_ = false, stack_params_ = false;
     Inst* tail_ret_ = nullptr;
-    bool small_ = false;
     Vec<u32> saved_int_, saved_fp_;
 
     bool folded(usize id) const { return skip_[id] != Fold::None; }
@@ -228,6 +230,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     static bool is_table_root(const Block*) { return false; }
     static bool table_touch(const Block*) { return false; }
     static constexpr bool follow_outer_part = true;
+    static constexpr bool freq_weights = true;
     static bool rematerializable(const Inst* i) {
         return i->op == Op::Const || i->op == Op::FConst || i->op == Op::GlobalAddr || i->op == Op::StrAddr;
     }
@@ -425,6 +428,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
             compute_dominators(f_);
             number_dominators(f_);
             compute_loop_depth(f_);
+            place_blocks(f_, layout);
             f_.blocks = std::move(layout);
         }
         number_blocks(f_);
@@ -432,8 +436,68 @@ class FuncGen : public FuncAlloc<FuncGen> {
         f_.cfg_changed();
         if (optimized_) {
             compute_block_freq(f_);
+            fold_addends();
+            shift_tested_bits();
             place_constants();
         }
+    }
+
+    void shift_tested_bits() {
+        uses_.build(f_);
+        for (Block* b : f_.blocks) {
+            Inst* t = b->terminator();
+            if (!t || t->op != Op::CondBr) continue;
+            Inst* c = t->ops[0];
+            if ((c->op != Op::Eq && c->op != Op::Ne) || !c->ops[1]->is_const(0) || c->block != b || uses_[c->id].size() != 1) continue;
+            Inst* a = c->ops[0];
+            if (a->op != Op::And || a->block != b || uses_[a->id].size() != 1) continue;
+            for (usize s = 0; s < 2; ++s) {
+                Inst* one = a->ops[s];
+                if (one->op != Op::Shl || !one->ops[0]->is_const(1) || one->ops[1]->is_const() || one->block != b
+                    || uses_[one->id].size() != 1)
+                    continue;
+                Inst* x = a->ops[1 - s];
+                Inst* k = one->ops[0];
+                one->set_op(Op::Shr);
+                set_operand(one, 0, x);
+                set_operands(a, {one, k});
+                usize from = b->index_of(one), to = b->index_of(a);
+                if (from + 1 < to) b->erase_at(from), b->insert_at(to - 1, one);
+                uses_.build(f_);
+                break;
+            }
+        }
+    }
+    static bool swaps_half(const Inst* i) {
+        const Inst* s = i->ops[0];
+        return i->op == Op::Shr && i->ty == Ty::I32 && i->ops[1]->is_const(16) && s->op == Op::Bswap && s->ty == Ty::I32
+            && (s->ops[0]->op == Op::ZExt16 || (s->ops[0]->op == Op::Load && s->ops[0]->mem == Ty::I16 && !s->ops[0]->mem_signed));
+    }
+
+    Vec<i64> addend_;
+    i64 addend_of(const Inst* v) const { return usize(v->id) < addend_.size() ? addend_[v->id] : 0; }
+    void set_addend(const Inst* v, i64 k) {
+        if (addend_.size() <= usize(v->id)) addend_.resize(usize(f_.next_id) + 64, 0);
+        addend_[v->id] = k;
+    }
+    void fold_addends() {
+        constexpr i64 reach = i64{1} << 20;
+        uses_.build(f_);
+        bool any = false;
+        for (Inst* i : insts_of(f_)) {
+            if (i->op != Op::Add || i->ty != Ty::I64 || !i->ops[1]->is_const()) continue;
+            const Inst* g = i->ops[0];
+            i64 k = i->ops[1]->imm;
+            if ((g->op != Op::GlobalAddr && g->op != Op::StrAddr) || g->imm < 0 || tls_global(g) || k == 0 || k >= reach || k <= -reach
+                || std::ranges::all_of(uses_[i->id], [&](const Inst* u) { return mem_user(u, i); }))
+                continue;
+            i->set_op(g->op);
+            i->imm = g->imm;
+            i->ops.clear();
+            set_addend(i, k);
+            any = true;
+        }
+        if (any) eliminate_dead_code(f_);
     }
 
     void place_constants() {
@@ -515,6 +579,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 if (n.rep || !n.direct) continue;
                 Inst* d = f_.new_inst(c->op, c->ty);
                 d->imm = c->imm, d->mem = c->mem;
+                if (i64 k = addend_of(c)) set_addend(d, k);
                 n.rep = d;
                 usize p = std::min(b->insts.size() - 1, usize(n.first));
                 while (p > 0 && b->insts[p - 1]->op == b->insts[p]->op
@@ -666,7 +731,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
             }
         for (Block* b : f_.blocks)
             for (Inst* g : b->insts) {
-                if (g->dead || g->op != Op::GlobalAddr || g->imm < 0 || tls_global(g)
+                if (g->dead || g->op != Op::GlobalAddr || g->imm < 0 || tls_global(g) || addend_of(g)
                     || skip_[g->id] != Fold::None || uses_[g->id].size() != 1)
                     continue;
                 Inst* u = uses_[g->id][0];
@@ -735,6 +800,10 @@ class FuncGen : public FuncAlloc<FuncGen> {
                     && (i->ops[0]->op == Op::SExt || i->ops[0]->op == Op::ZExt) && sole_use(i->ops[0], b))
                     fold_reader(i->ops[0], Fold::Operand);
             }
+        for (Block* b : f_.blocks)
+            for (Inst* i : b->insts)
+                if (!i->dead && skip_[i->id] == Fold::None && i->op == Op::Shr && swaps_half(i) && sole_use(i->ops[0], b))
+                    fold_reader(i->ops[0], Fold::Operand);
         compute_positions();
         build_intervals(compute_live_out());
     }
@@ -873,7 +942,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
             a_.ins(ldst_reg(size, opc, fp, rt, base, S2));
         }
     }
-    void data_addr(u32 r, i32 index, bool is_string) { mov_addr(a_, out_.data, r, index, is_string, false); }
+    void data_addr(u32 r, const Inst* v, bool is_string) { mov_addr(a_, out_.data, r, i32(v->imm), is_string, false, addend_of(v)); }
     void thread_ptr(u32 r, u32 t) {
         auto slot = find(mod_.globals, "__ftl_tls_slot", &Global::name);
         if (slot == mod_.globals.end())
@@ -893,7 +962,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
             case Op::Alloca: return add_off(r, SP, u64(alloca_off_[v->id]));
             case Op::Const: return a_.mov_imm(sf_of(v->ty), r, u64(v->imm));
             case Op::FConst: return a_.mov_imm(1, r, fp_bits(v->fimm, v->ty == Ty::F32));
-            case Op::StrAddr: return data_addr(r, i32(v->imm), true);
+            case Op::StrAddr: return data_addr(r, v, true);
             case Op::GlobalAddr:
                 if (tls_global(v)) {
                     u32 t = LR;
@@ -908,7 +977,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                     a_.ins(add_reg(1, r, r, t));
                     return;
                 }
-                return data_addr(r, i32(v->imm), false);
+                return data_addr(r, v, false);
             default: fatal("internal: a64: {} is not made in place (in {})", op_name(v->op), codegen_fn);
         }
     }
@@ -1056,16 +1125,45 @@ class FuncGen : public FuncAlloc<FuncGen> {
         }
     }
     bool forwards(const Block* b) const { return fwd_[b->id] != b; }
-    Block* next_block(const Block* b) const {
-        for (usize k = usize(b->id) + 1; k < f_.blocks.size(); ++k)
-            if (!forwards(f_.blocks[k])) return f_.blocks[k];
-        return nullptr;
+    Vec<Block*> next_;
+    Vec<Block*> emit_order() {
+        Vec<Block*> order;
+        if (optimized_) {
+            order = chain_blocks(f_, fwd_);
+        } else {
+            for (Block* b : f_.blocks)
+                if (!forwards(b)) order.push_back(b);
+        }
+        next_.assign(f_.blocks.size(), nullptr);
+        for (usize k = 0; k + 1 < order.size(); ++k) next_[order[k]->id] = order[k + 1];
+        return order;
+    }
+    Block* next_block(const Block* b) const { return next_[b->id]; }
+    Block* repeat_ = nullptr;
+    bool repeating_ = false;
+    Vec<usize> table_at_;
+    usize emit_start_ = 0;
+    static constexpr usize max_repeated_insts = 16, max_repeats = 400;
+    usize repeats_ = 0;
+    bool repeats_dispatch(const Block* from, const Block* to) {
+        if (!optimized_ || long_ || repeating_ || from->cold || to->freq < 1 || to->loop_depth == 0
+            || to->preds.size() < 4 || to->insts.back()->op != Op::Switch || to->insts.size() > max_repeated_insts)
+            return false;
+        if (wrap_ && (wrap_roots_[to->id] || restore_at_[to->id])) return false;
+        return ++repeats_ <= max_repeats;
     }
     void jump(Block* from, Block* to) {
-        if (next_block(from) != fwd_[to->id]) branch_to(to, b(0), 26);
+        if (next_block(from) == fwd_[to->id]) return;
+        if (repeats_dispatch(from, fwd_[to->id])) repeat_ = fwd_[to->id];
+        else branch_to(to, b(0), 26);
     }
     void cond_jump(Block* to, u32 word) {
-        if (!long_) return branch_to(to, word, (word >> 25 & 0x3F) == 0x1B ? 14 : 19);
+        i32 n = branches_++;
+        if (!long_ && (usize(n) >= far_.size() || !far_[n])) {
+            branch_to(to, word, (word >> 25 & 0x3F) == 0x1B ? 14 : 19);
+            fixes_.back().branch = n;
+            return;
+        }
         a_.ins(word ^ ((word >> 24) == 0x54 ? 1u : 1u << 24) | 2u << 5);
         branch_to(to, b(0), 26);
     }
@@ -1104,7 +1202,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
         u32 sf = sf_of(x->ty);
         if (x->op == Op::Const && y->op != Op::Const) swap(x, y), cc = cond_of(mirrored_compare(c->op));
         if ((c->op == Op::Eq || c->op == Op::Ne) && y->op == Op::Const && (sf ? y->imm : i32(y->imm)) == -1
-            && skip_[x->id] == Fold::None && loc_[x->id] >= 0 && loc_[x->id] < V && a_.pos() >= block_pos_[c->block->id] + 4) {
+            && skip_[x->id] == Fold::None && loc_[x->id] >= 0 && loc_[x->id] < V && a_.pos() >= emit_start_ + 4) {
             usize p = a_.pos() - 4;
             u32 w = u32(a_.code[p]) | a_.code[p + 1] << 8 | a_.code[p + 2] << 16 | u32(a_.code[p + 3]) << 24;
             if (w == sub_imm(sf, u32(loc_[x->id]), w >> 5 & 31, 1)) {
@@ -1192,11 +1290,13 @@ class FuncGen : public FuncAlloc<FuncGen> {
             else a_.mov_imm(sf, S1, range - 1), a_.ins(cmp_reg(sf, idx, S1));
             cond_jump(b->succs[0], b_cond(HI, 0));
         }
+        if (repeating_) fixes_.push_back({a_.pos(), b->id, 0, 21});
         a_.ins(adr(S1, 16));
         a_.ins(ldst_reg(2, 2, false, S2, S1, idx, true, sf ? 3 : 2));
         a_.ins(add_reg(1, S1, S1, S2));
         a_.ins(br(S1));
-        usize table = a_.pos();
+        if (repeating_) return;
+        usize table = table_at_[b->id] = a_.pos();
         for (Block* x : jt.targets) {
             fixes_.push_back({a_.pos(), fwd_[x->id]->id, u32(table), 32});
             a_.ins(0);
@@ -1213,12 +1313,12 @@ class FuncGen : public FuncAlloc<FuncGen> {
         if (skip_[c->id] == Fold::Fused && is_int_compare(c->op) && c->ops[1]->is_const(0)
             && skip_[c->ops[0]->id] != Fold::Operand && skip_[c->ops[0]->id] != Fold::Fused) {
             if (c->op == Op::Eq || c->op == Op::Ne || c->op == Op::Ule || c->op == Op::Ugt) zero_test = c->ops[0];
-            else if ((c->op == Op::Slt || c->op == Op::Sge) && small_
+            else if ((c->op == Op::Slt || c->op == Op::Sge)
                      && (c->ops[0]->ty == Ty::I32 || c->ops[0]->ty == Ty::I64))
                 sign_test = c->ops[0];
         }
         Inst* bit_test = skip_[c->id] == Fold::Fused && (c->op == Op::Eq || c->op == Op::Ne) && c->ops[1]->is_const(0)
-                && skip_[c->ops[0]->id] == Fold::Operand && small_
+                && skip_[c->ops[0]->id] == Fold::Operand
             ? c->ops[0] : nullptr;
         i32 bit = -1;
         if (bit_test) {
@@ -1261,7 +1361,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
         i32 global = -1;
     };
     bool paged(const Inst* g) const {
-        return g->op == Op::GlobalAddr && g->imm >= 0 && !tls_global(g)
+        return g->op == Op::GlobalAddr && g->imm >= 0 && !tls_global(g) && !addend_of(g)
             && (skip_[g->id] == Fold::Remat || skip_[g->id] == Fold::Page);
     }
     Addr page(const Inst* g, i64 k) {
@@ -1333,6 +1433,11 @@ class FuncGen : public FuncAlloc<FuncGen> {
         done(i, d);
     }
     void int_binary(Inst* i) {
+        if (i->op == Op::Shr && skip_[i->ops[0]->id] == Fold::Operand && i->ops[0]->op == Op::Bswap) {
+            u32 d = D(i, S0);
+            a_.ins(rev16(d, R(i->ops[0]->ops[0], S0)));
+            return done(i, d);
+        }
         if (i->op == Op::Sub && i->ops[0]->is_const(0) && skip_[i->ops[1]->id] == Fold::Operand && i->ops[1]->op == Op::And)
             return bit_mask(i, i->ops[1]);
         u32 sf = sf_of(i->ty);
@@ -1770,8 +1875,19 @@ class FuncGen : public FuncAlloc<FuncGen> {
         }
         if (is_compare(i->op) || chain_[i->id]) {
             if (!live(i)) return;
-            Cond cc = compare(i);
             u32 d = D(i, S0);
+            if (i->op == Op::Ne && i->ops[1]->is_const(0) && skip_[i->ops[0]->id] == Fold::Operand && i->ops[0]->op == Op::And) {
+                Inst* x = i->ops[0]->ops[0];
+                Inst* m = i->ops[0]->ops[1];
+                u32 sf = sf_of(i->ops[0]->ty);
+                u64 bit = sf ? u64(m->imm) : u32(m->imm);
+                if (m->op == Op::Const && std::has_single_bit(bit)) {
+                    u32 k = u32(std::countr_zero(bit));
+                    a_.ins(ubfm(sf, d, R(x, S0), k, k));
+                    return done(i, d);
+                }
+            }
+            Cond cc = compare(i);
             a_.ins(cset(0, d, cc));
             return done(i, d);
         }
@@ -2089,56 +2205,88 @@ class FuncGen : public FuncAlloc<FuncGen> {
             } else if (e.kind == SegEvent::End) loc_[v] = slot_of_[v];
     }
 
+    void emit_block(Block* b) {
+        emit_start_ = a_.pos();
+        if (wrap_) {
+            framed_ = framed_blocks_[b->id];
+            if (wrap_roots_[b->id]) prologue();
+            if (!framed_ && restore_at_[b->id]) framed_ = true, epilogue(false), framed_ = false;
+        }
+        for_each_child(b, [&](usize v, i32 l) {
+            loc_[v] = l;
+            if (remat_[v]) skip_[v] = l < 0 ? Fold::Remat : Fold::None;
+        });
+        if (moves_at_entry(b)) edge_moves(b->preds[0], b, false);
+        if (!block_segs_.empty())
+            for (auto& [v, r] : block_segs_[b->id]) loop_slot_[v] = loc_[v], loc_[v] = r;
+        if (!entry_loads_.empty()) load_promoted(entry_loads_[b->id]);
+        if (any_def_slot_)
+            for (const Inst* i : b->insts)
+                if (i->op == Op::Arg || i->op == Op::Phi) store_def_slot(i);
+        for (at_ = 0; at_ < b->insts.size(); ++at_) {
+            Inst* i = b->insts[at_];
+            if (i->dead) continue;
+            bool segs = !seg_at_.empty() && !seg_at_[i->id].empty();
+            if (segs) segments_before(i);
+            inst(i);
+            if (any_def_slot_ && i->op != Op::Arg && i->op != Op::Phi) store_def_slot(i);
+            if (segs) segments_after(i);
+        }
+        if (!block_segs_.empty())
+            for (auto& [v, r] : block_segs_[b->id]) loc_[v] = loop_slot_[v];
+        for_each_child(b, [&](usize v, i32) {
+            loc_[v] = split_home_[v];
+            if (remat_[v]) skip_[v] = remat_[v] == RematValue ? Fold::Remat : Fold::None;
+        });
+    }
+
     void emit() {
         if (!wrap_) prologue();
         entry_moves();
         find_forwarders();
-        usize count = 0;
-        for (const Block* b : f_.blocks) count += b->insts.size();
-        small_ = count <= 3072;
+        Vec<Block*> order = emit_order();
+        usize start = a_.pos(), data = out_.data.size(), calls = out_.calls.size(), fixes = fixes_.size();
+        i32 branches = branches_;
+        for (int round = 0;; ++round) {
+            emit_blocks(order);
+            usize missed = 0;
+            for (const Fix& x : fixes_)
+                if (!resolve(x)) {
+                    ++missed;
+                    if (x.branch < 0 || round == 3) return void(out_of_range = true);
+                    if (far_.size() < usize(branches_)) far_.resize(usize(branches_), 0);
+                    far_[x.branch] = 1;
+                }
+            if (!missed) return;
+            a_.code.resize(start), out_.data.resize(data), out_.calls.resize(calls), fixes_.resize(fixes);
+            branches_ = branches;
+        }
+    }
+    void emit_blocks(const Vec<Block*>& order) {
         block_pos_.assign(f_.blocks.size(), 0);
-        for (Block* b : f_.blocks) {
-            if (forwards(b)) continue;
+        table_at_.assign(f_.blocks.size(), 0), repeats_ = 0;
+        for (Block* b : order) {
             block_pos_[b->id] = a_.pos();
-            if (wrap_) {
-                framed_ = framed_blocks_[b->id];
-                if (wrap_roots_[b->id]) prologue();
-                if (!framed_ && restore_at_[b->id]) framed_ = true, epilogue(false), framed_ = false;
-            }
-            for_each_child(b, [&](usize v, i32 l) {
-                loc_[v] = l;
-                if (remat_[v]) skip_[v] = l < 0 ? Fold::Remat : Fold::None;
-            });
-            if (moves_at_entry(b)) edge_moves(b->preds[0], b, false);
-            if (!block_segs_.empty())
-                for (auto& [v, r] : block_segs_[b->id]) loop_slot_[v] = loc_[v], loc_[v] = r;
-            if (!entry_loads_.empty()) load_promoted(entry_loads_[b->id]);
-            if (any_def_slot_)
-                for (const Inst* i : b->insts)
-                    if (i->op == Op::Arg || i->op == Op::Phi) store_def_slot(i);
-            for (at_ = 0; at_ < b->insts.size(); ++at_) {
-                Inst* i = b->insts[at_];
-                if (i->dead) continue;
-                bool segs = !seg_at_.empty() && !seg_at_[i->id].empty();
-                if (segs) segments_before(i);
-                inst(i);
-                if (any_def_slot_ && i->op != Op::Arg && i->op != Op::Phi) store_def_slot(i);
-                if (segs) segments_after(i);
-            }
-            if (!block_segs_.empty())
-                for (auto& [v, r] : block_segs_[b->id]) loc_[v] = loop_slot_[v];
-            for_each_child(b, [&](usize v, i32) {
-                loc_[v] = split_home_[v];
-                if (remat_[v]) skip_[v] = remat_[v] == RematValue ? Fold::Remat : Fold::None;
-            });
+            repeat_ = nullptr;
+            emit_block(b);
+            if (Block* d = repeat_) repeating_ = true, emit_block(d), repeating_ = false;
         }
-        for (const Fix& x : fixes_) {
-            i64 off = i64(block_pos_[x.block]) - i64(x.at);
-            if (x.bits == 32) a_.set(x.at, u32(block_pos_[x.block] - x.word));
-            else if (x.bits == 26) a_.set(x.at, x.word | b(off));
-            else if (off >= -(i64{2} << x.bits) && off < (i64{2} << x.bits)) a_.set(x.at, x.word | (u32(off >> 2) & ((1u << x.bits) - 1)) << 5);
-            else out_of_range = true;
+    }
+    bool resolve(const Fix& x) {
+        i64 off = i64(block_pos_[x.block]) - i64(x.at);
+        if (x.bits == 32) {
+            a_.set(x.at, u32(block_pos_[x.block] - x.word));
+        } else if (x.bits == 21) {
+            off = i64(table_at_[x.block]) - i64(x.at);
+            if (off >= i64{1} << 20 || off < -(i64{1} << 20)) return false;
+            a_.set(x.at, adr(S1, off));
+        } else if (x.bits == 26) {
+            a_.set(x.at, x.word | b(off));
+        } else {
+            if (off < -(i64{2} << x.bits) || off >= i64{2} << x.bits) return false;
+            a_.set(x.at, x.word | (u32(off >> 2) & ((1u << x.bits) - 1)) << 5);
         }
+        return true;
     }
 };
 
@@ -2195,7 +2343,11 @@ void emit_block_copy(A64Asm& a, bool overlap) {
         a.ins(ret());
     };
     a.ins(cmp_imm(1, 2, 16));
-    FwdBranch to16 = fwd_branch(a, b_cond(HS, 0));
+    FwdBranch below16 = fwd_branch(a, b_cond(LO, 0));
+    a.ins(cmp_imm(1, 2, 32));
+    FwdBranch to32 = fwd_branch(a, b_cond(HI, 0));
+    ends(4);
+    below16.bind();
     FwdBranch to8 = fwd_branch(a, tbnz(2, 3, 0), true);
     FwdBranch to4 = fwd_branch(a, tbnz(2, 2, 0), true);
     FwdBranch none = fwd_branch(a, cbz(1, 2, 0));
@@ -2212,10 +2364,6 @@ void emit_block_copy(A64Asm& a, bool overlap) {
     ends(2);
     to8.bind();
     ends(3);
-    to16.bind();
-    a.ins(cmp_imm(1, 2, 32));
-    FwdBranch to32 = fwd_branch(a, b_cond(HI, 0));
-    ends(4);
 
     to32.bind();
     a.ins(add_reg(1, 4, 1, 2));
@@ -2308,7 +2456,11 @@ void emit_memset(A64Asm& a) {
     };
     a.ins(vdup_byte(v, 1));
     a.ins(cmp_imm(1, 2, 16));
-    FwdBranch to16 = fwd_branch(a, b_cond(HS, 0));
+    FwdBranch below16 = fwd_branch(a, b_cond(LO, 0));
+    a.ins(cmp_imm(1, 2, 32));
+    FwdBranch to32 = fwd_branch(a, b_cond(HI, 0));
+    ends(4);
+    below16.bind();
     FwdBranch to8 = fwd_branch(a, tbnz(2, 3, 0), true);
     FwdBranch to4 = fwd_branch(a, tbnz(2, 2, 0), true);
     FwdBranch none = fwd_branch(a, cbz(1, 2, 0));
@@ -2323,10 +2475,6 @@ void emit_memset(A64Asm& a) {
     ends(2);
     to8.bind();
     ends(3);
-    to16.bind();
-    a.ins(cmp_imm(1, 2, 32));
-    FwdBranch to32 = fwd_branch(a, b_cond(HI, 0));
-    ends(4);
     to32.bind();
     a.ins(add_reg(1, 5, 0, 2));
     a.ins(cmp_imm(1, 2, 128));
@@ -2355,10 +2503,29 @@ void emit_memset(A64Asm& a) {
     a.ins(ret());
 }
 
+constexpr u32 neon_memchr[] = {
+    0xb4000362u, 0x927cec03u, 0x4e010c21u, 0x3cc10460u, 0x6e218c00u, 0xd37ef404u, 0x0f0c8400u, 0x9e660005u,
+    0x9ac424a5u, 0xb4000105u, 0xdac000a5u, 0xdac010a5u, 0xd342fca5u, 0xeb05005fu, 0x8b050000u, 0x9a9f8000u,
+    0xd65f03c0u, 0xcb000064u, 0xeb040042u, 0x54000109u, 0x3cc10460u, 0x6e218c00u, 0x0f0c8400u, 0x9e660005u,
+    0xb50000a5u, 0xf1004042u, 0x54ffff48u, 0xd2800000u, 0xd65f03c0u, 0xdac000a5u, 0xdac010a5u, 0xd342fca5u,
+    0xeb05005fu, 0xd1004063u, 0x8b050060u, 0x9a9f8000u, 0xd65f03c0u,
+};
+constexpr u32 neon_strlen[] = {
+    0x927cec03u, 0x3cc10460u, 0x4e209800u, 0xd37ef404u, 0x0f0c8400u, 0x9e660005u, 0x9ac424a5u, 0xb40000a5u,
+    0xdac000a5u, 0xdac010a5u, 0xd342fca0u, 0xd65f03c0u, 0x3cc10460u, 0x4e209800u, 0x0f0c8400u, 0x9e660005u,
+    0xb4ffff85u, 0xdac000a5u, 0xdac010a5u, 0xd1004063u, 0xcb000060u, 0x8b450800u, 0xd65f03c0u,
+};
 bool emit_handwritten(Function* f, const Module& m, FuncCode& out) {
     if (!f->is_runtime || f->user_body) return false;
     A64Asm& a = out.a;
     const String& n = f->name;
+    if (n == "memchr" || n == "strlen") {
+        if (n == "memchr")
+            for (u32 w : neon_memchr) a.ins(w);
+        else
+            for (u32 w : neon_strlen) a.ins(w);
+        return true;
+    }
     if (n == "setjmp") {
         a.ins(ldst_uimm(3, 0, false, ZR, 0, 176));
         emit_setjmp_body(a);

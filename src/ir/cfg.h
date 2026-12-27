@@ -216,6 +216,8 @@ void release_body(Function& f);
 void compute_loop_depth(Function& f);
 
 void compute_block_freq(Function& f);
+void place_blocks(Function& f, Vec<Block*>& order);
+[[nodiscard]] Vec<Block*> chain_blocks(const Function& f, const Vec<Block*>& forward);
 [[nodiscard]] inline f32 depth_weight(i32 depth) { return f32(1u << (3 * min(depth, 6))); }
 [[nodiscard]] f32 succ_share(const Function& f, const Block* b, const Block* s);
 [[nodiscard]] f32 measured_share(const Function& f, const Block* b, const Block* s);

@@ -251,7 +251,7 @@ static bool hoist_into_guard(Block* pre) {
 }
 
 static bool reads_unwritten(const AliasInfo& ai, const MemoryWrites& w, const Inst* call) {
-    if (w.unknown || w.typed_unknown || w.root_writes) return false;
+    if (w.unknown || w.typed_unknown || w.root_writes || !w.based.empty()) return false;
     for (usize c = 1; c < w.written.size(); ++c) {
         if (!w.written[c]) continue;
         if (ai.escapes(i32(c))) return false;

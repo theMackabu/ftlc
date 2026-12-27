@@ -86,6 +86,7 @@ inline u32 lsrv(u32 sf, u32 rd, u32 rn, u32 rm) { return 0x1AC02400u | sf << 31 
 inline u32 asrv(u32 sf, u32 rd, u32 rn, u32 rm) { return 0x1AC02800u | sf << 31 | rm << 16 | rn << 5 | rd; }
 inline u32 rorv(u32 sf, u32 rd, u32 rn, u32 rm) { return 0x1AC02C00u | sf << 31 | rm << 16 | rn << 5 | rd; }
 inline u32 rbit(u32 sf, u32 rd, u32 rn) { return 0x5AC00000u | sf << 31 | rn << 5 | rd; }
+inline u32 rev16(u32 rd, u32 rn) { return 0x5AC00400u | rn << 5 | rd; }
 inline u32 rev(u32 sf, u32 rd, u32 rn) { return (sf ? 0xDAC00C00u : 0x5AC00800u) | rn << 5 | rd; }
 inline u32 clz(u32 sf, u32 rd, u32 rn) { return 0x5AC01000u | sf << 31 | rn << 5 | rd; }
 inline u32 sbfm(u32 sf, u32 rd, u32 rn, u32 immr, u32 imms) {

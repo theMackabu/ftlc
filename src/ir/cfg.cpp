@@ -639,7 +639,12 @@ f32 opcode_weight(const Block* b, usize j) {
     const Inst* t = b->terminator();
     if (!t || t->op != Op::CondBr || b->succs.size() != 2 || t->ops.empty()) return 1.0f;
     const Inst* c = t->ops[0];
-    if (c->ops.size() != 2 || !c->ops[1]->is_const() || c->ops[0]->is_const() || c->ops[1]->imm != 0) return 1.0f;
+    if (c->ops.size() != 2 || !c->ops[1]->is_const() || c->ops[0]->is_const()) return 1.0f;
+    if (c->ops[1]->imm == 128 && c->ops[0]->op == Op::Load && c->ops[0]->mem == Ty::I8 && !c->ops[0]->mem_signed) {
+        bool high = c->op == Op::Sge || c->op == Op::Uge, low = c->op == Op::Slt || c->op == Op::Ult;
+        return (j == 0 && high) || (j == 1 && low) ? 0.5f : 1.0f;
+    }
+    if (c->ops[1]->imm != 0) return 1.0f;
     bool null = c->ops[0]->op == Op::Load && c->ops[0]->ty == Ty::I64;
     bool rare_true = c->op == Op::Slt || c->op == Op::Sle || (null && c->op == Op::Eq);
     bool rare_false = c->op == Op::Sgt || c->op == Op::Sge || (null && c->op == Op::Ne);
@@ -681,22 +686,120 @@ f32 succ_share(const Function& f, const Block* b, const Block* s) {
     return sum > 0 ? mine / sum : 1.0f;
 }
 
-void compute_block_freq(Function& f) {
+Vec<Block*> chain_blocks(const Function& f, const Vec<Block*>& forward) {
+    Vec<Block*> order;
+    for (Block* b : f.blocks)
+        if (forward[b->id] == b) order.push_back(b);
+    usize nb = order.size();
+    Vec<i32> at(f.blocks.size(), 0), next(nb, -1), prev(nb, -1), head(nb, 0);
+    for (usize k = 0; k < nb; ++k) at[order[k]->id] = i32(k), head[k] = i32(k);
+    struct Edge {
+        f32 freq;
+        i32 from, to;
+    };
+    Vec<Edge> edges;
+    for (usize k = 0; k < nb; ++k) {
+        Block* b = order[k];
+        const Inst* t = b->terminator();
+        if (!t || (t->op != Op::Br && t->op != Op::CondBr)) continue;
+        for (Block* s : b->succs) {
+            i32 to = at[forward[s->id]->id];
+            if (to == 0 || to == i32(k) || unlikely_block(b) != unlikely_block(order[to])) continue;
+            f32 share = s->loop_depth >= b->loop_depth ? succ_share(f, b, s)
+                                                       : 1.0f / depth_weight(b->loop_depth - s->loop_depth);
+            edges.push_back({b->freq * share, i32(k), to});
+        }
+    }
+    stable_sort(edges, [](const Edge& a, const Edge& b) {
+        if (a.freq != b.freq) return a.freq > b.freq;
+        return (a.to == a.from + 1) > (b.to == b.from + 1);
+    });
+    auto find_head = [&](i32 v) {
+        while (head[v] != v) v = head[v] = head[head[v]];
+        return v;
+    };
+    for (const Edge& e : edges) {
+        if (next[e.from] >= 0 || prev[e.to] >= 0) continue;
+        i32 h = find_head(e.from);
+        if (h == e.to) continue;
+        next[e.from] = e.to, prev[e.to] = e.from, head[e.to] = h;
+    }
+    Vec<Block*> out;
+    out.reserve(nb);
+    for (usize k = 0; k < nb; ++k)
+        if (prev[k] < 0)
+            for (i32 v = i32(k); v >= 0; v = next[v]) out.push_back(order[v]);
+    return out;
+}
+
+void place_blocks(Function& f, Vec<Block*>& order) {
+    Vec<u8> in_loop(f.blocks.size(), 0);
+    Vec<Block*> latches, body, moved;
+    for (Block* h : f.blocks) {
+        if (h->loop_depth == 0) continue;
+        latches.clear();
+        for (Block* p : h->preds)
+            if (is_back_edge(h, p)) latches.push_back(p);
+        if (latches.empty()) continue;
+        loop_body(h, latches, body, in_loop);
+        usize at = 0, left = body.size();
+        while (!in_loop[order[at]->id]) ++at;
+        moved.clear();
+        usize to = at;
+        for (usize k = at; left; ++k) {
+            Block* b = order[k];
+            if (in_loop[b->id]) order[to++] = b, --left;
+            else moved.push_back(b);
+        }
+        for (Block* b : moved) order[to++] = b;
+        for (Block* b : body) in_loop[b->id] = 0;
+    }
+    stable_sort(order.begin() + 1, order.end(),
+                [](const Block* a, const Block* b) { return unlikely_block(a) < unlikely_block(b); });
+}
+
+static Vec<i32> forward_order(const Function& f, Vec<Block*>& order) {
+    usize nb = f.blocks.size();
+    Vec<i32> at(nb, -1);
+    Vec<Pair<Block*, usize>> stack{{f.blocks[0], 0}};
+    at[f.blocks[0]->id] = 0;
+    while (!stack.empty()) {
+        auto& [b, k] = stack.back();
+        if (k == b->succs.size()) {
+            order.push_back(b);
+            stack.pop_back();
+            continue;
+        }
+        Block* s = b->succs[k++];
+        if (at[s->id] >= 0) continue;
+        at[s->id] = 0;
+        stack.push_back({s, 0});
+    }
+    std::reverse(order.begin(), order.end());
+    for (usize k = 0; k < order.size(); ++k) at[order[k]->id] = i32(k);
+    return at;
+}
+
+static bool spread_block_freq(Function& f, bool irreducible) {
     usize nb = f.blocks.size();
     Vec<u32> succ_at(nb + 1, 0);
     for (Block* b : f.blocks) succ_at[b->id + 1] = u32(b->succs.size());
     for (usize k = 0; k < nb; ++k) succ_at[k + 1] += succ_at[k];
     Vec<u8> back(succ_at[nb], 0), header(nb, 0), done(nb, 0);
     Vec<i32> fwd_preds(nb, 0);
+    Vec<Block*> order;
+    Vec<i32> at;
+    if (irreducible) at = forward_order(f, order);
     for (Block* b : f.blocks) {
         b->freq = b->loop_freq = 0, b->branch_w = branch_weight(b);
         for (usize j = 0; j < b->succs.size(); ++j) {
             Block* s = b->succs[j];
-            if (s->loop_depth > 0 && is_back_edge(s, b)) back[succ_at[b->id] + j] = 1, header[s->id] = 1;
+            if (irreducible ? at[s->id] <= at[b->id] : s->loop_depth > 0 && is_back_edge(s, b)) back[succ_at[b->id] + j] = 1, header[s->id] = s->loop_depth > 0;
             else ++fwd_preds[s->id];
         }
     }
     Vec<Block*> work{f.blocks[0]};
+    if (irreducible) work.assign(order.rbegin(), order.rend());
     f.blocks[0]->freq = f.blocks[0]->loop_freq = 1;
     while (!work.empty()) {
         Block* b = take_back(work);
@@ -726,11 +829,17 @@ void compute_block_freq(Function& f) {
             s->loop_freq += qb * share;
             int dd = std::clamp(s->loop_depth - b->loop_depth, -6, 6);
             s->freq += fb * share * (dd >= 0 ? depth_weight(dd) : 1.0f / depth_weight(-dd));
-            if (--fwd_preds[s->id] == 0) work.push_back(s);
+            if (--fwd_preds[s->id] == 0 && !irreducible) work.push_back(s);
         }
     }
+    bool all = true;
     for (Block* b : f.blocks)
-        if (!done[b->id]) b->loop_freq = 1, b->freq = depth_weight(b->loop_depth);
+        if (!done[b->id]) b->loop_freq = 1, b->freq = depth_weight(b->loop_depth), all = false;
+    return all;
+}
+
+void compute_block_freq(Function& f) {
+    if (!spread_block_freq(f, false)) spread_block_freq(f, true);
 }
 
 }
