@@ -31,8 +31,10 @@ inline void evict_runs(const String& run_dir, const String& keep) {
         if (std::strchr(e->d_name, '.')) continue;
         String p = run_dir + "/" + e->d_name;
         struct stat st;
-        if (p != keep && lstat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode))
-            exes.push_back({p, st.st_mtim.tv_sec, st.st_mtim.tv_nsec});
+        if (p != keep && lstat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+            auto mt = Track::modified_time(st);
+            exes.push_back({p, mt.tv_sec, mt.tv_nsec});
+        }
     }
     closedir(d);
     if (exes.size() < usize(max)) return;

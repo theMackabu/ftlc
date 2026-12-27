@@ -5,8 +5,9 @@
 
 #if __cplusplus <= 202002L
 #error "ftlc requires C++23"
-#elif !(defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))) && !defined(__wasm__) && !defined(__ftl_host_os__)
-#error "ftlc runs on x86-64 and arm64 Linux and, built by its own cross compiler, on macOS, Windows and WASI"
+#elif !(defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))) \
+      && !(defined(__APPLE__) && defined(__aarch64__)) && !defined(__wasm__) && !defined(__ftl_host_os__)
+#error "a system compiler can build ftlc on x86-64 Linux, arm64 Linux or arm64 macOS"
 #elif !(defined(__GNUC__) || defined(__clang__) || defined(__FTLC__))
 #error "ftlc builds with GCC, Clang or ftlc only"
 #elif !defined(__FTLC__) && (defined(__clang__) ? __clang_major__ < 18 : __GNUC__ < 14)
