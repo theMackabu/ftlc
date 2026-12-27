@@ -490,6 +490,10 @@ Vec<u32> by_cost(Vec<u64>& c, u64& total) {
     return order;
 }
 
+// These calls touch spare capacity after reserve(), before the first
+// insert. Only FTLC's own containers expose that storage for writes.
+// A host standard library can keep it inaccessible until size() grows.
+#if defined(__FTLC__)
 void prefault(void* p, usize bytes) {
     constexpr usize block = usize{1} << 20;
     if (bytes < 4 * block || jobs() <= 1) return;
@@ -500,6 +504,9 @@ void prefault(void* p, usize bytes) {
         for (usize o = usize{k} * block, e = min(bytes, o + block); o < e; o += 4096) c[o] = 0;
     });
 }
+#else
+void prefault(void*, usize) {}
+#endif
 
 thread_local uptr stack_floor = 0;
 void set_stack_floor(usize stack_size) {

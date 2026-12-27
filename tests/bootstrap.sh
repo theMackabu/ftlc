@@ -15,6 +15,11 @@ export FTLC_NOCACHE=1
 cxx=${CXX:-c++}
 flags=(-std=c++23 -fsigned-char -w -Isrc -I"$dir/gen" "${defs[@]}")
 host=(-O0 -Wno-narrowing "${flags[@]}")
+if [[ $target == a64-macos ]]; then
+  "$cxx" "${host[@]}" -DFTLC_SYSTEM_MALLOC -fsanitize=address,undefined \
+    -fno-sanitize-recover=all tests/prefault.cpp -o "$dir/prefault"
+  ASAN_OPTIONS=detect_container_overflow=1 "$dir/prefault"
+fi
 "$cxx" "${host[@]}" src/tools/mkembed.cpp -o "$dir/mkembed"
 "$dir/mkembed" src "$dir/gen" "$target"
 "$cxx" "${host[@]}" src/tools/mkimage.cpp -o "$dir/mkimage"
