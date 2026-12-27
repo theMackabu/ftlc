@@ -67,8 +67,10 @@ FTLC_NOCACHE=1 build/stage0 $flags -O3 -w src/unity.cpp -o build/ftlc
 
 Use `CXX=clang++ tests/bootstrap.sh` to check the full bootstrap in a
 temporary directory. It compares stages two and three byte for byte and
-runs a program built by the last stage. The same check supports native
-arm64 and x86-64 Linux with a compatible system C++ compiler.
+runs a program built by the last stage. On macOS it also uses Xcode
+Clang's sanitizer runtimes to check reserved vector storage. The same
+check supports native arm64 and x86-64 Linux with a compatible system C++
+compiler.
 
 ## Other targets
 

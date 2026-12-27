@@ -566,6 +566,10 @@ SmallPages::~SmallPages() {}
 void SmallPages::keep(void*, usize) const {}
 #endif
 
+// These calls touch spare capacity after reserve(), before the first
+// insert. Only FTLC's own containers expose that storage for writes.
+// A host standard library can keep it inaccessible until size() grows.
+#if defined(__FTLC__)
 void prefault(void* p, usize bytes) {
     constexpr usize block = usize{2} << 20;
     if (bytes < 2 * block || jobs() <= 1) return;
@@ -577,6 +581,9 @@ void prefault(void* p, usize bytes) {
             c[o] = 0;
     });
 }
+#else
+void prefault(void*, usize) {}
+#endif
 
 thread_local uptr stack_floor = 0;
 void set_stack_floor(usize stack_size) {
