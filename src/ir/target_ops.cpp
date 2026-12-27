@@ -250,6 +250,8 @@ bool lower_target_ops(Function& f, bool optimized) {
         Inst* yh = op(Op::Shr, y, s32);
         Inst* p1 = op(Op::Mul, xl, yh);
         Inst* p2 = op(Op::Mul, xh, yl);
+        // Each op inserts an instruction. Sequence independent operands
+        // explicitly so host argument evaluation order cannot change the IR.
         Inst* carry = op(Op::Shr, op(Op::Mul, xl, yl), s32);
         Inst* mid = op(Op::Add, carry, op(Op::And, p1, m32));
         mid = op(Op::Add, mid, op(Op::And, p2, m32));
