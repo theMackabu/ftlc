@@ -156,7 +156,8 @@ inline int main(int argc, char** argv, int first, bool diff) {
     for (const String& o : opts) has_x = has_x || StringView(o).starts_with("-x");
     const bool script_cxx = !has_x && !is_source(script);
     if (script_cxx) opts.push_back("-x"), opts.push_back("c++");
-    const String self = "/proc/self/exe";
+    const String self = executable_path();
+    if (self.empty()) fatal("cannot find the running compiler");
     auto compile = [&](const Vec<String>& extra, const String& out, bool cache) {
         Vec<String> av{self};
         for (const String& o : opts) av.push_back(o);

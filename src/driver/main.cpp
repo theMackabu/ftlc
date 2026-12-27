@@ -3431,7 +3431,7 @@ void link_again(const Ftl::Program& prog, const Vec<Ftl::IR::UndefinedUse>& unde
 #if FTLC_CUDA
     Ftl::Cuda::explain_link(std::format("starts again with {}", args[0]));
 #endif
-    execv("/proc/self/exe", argv.data());
+    execv(Ftl::executable_path().c_str(), argv.data());
     execvp(main_argv[0], argv.data());
 #endif
     Ftl::diag_note("an archive member the link left out defines '%s', but the link could not run again with it: %s",

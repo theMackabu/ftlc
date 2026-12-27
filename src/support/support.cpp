@@ -13,6 +13,9 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
 
 #include <thread>
 
@@ -800,6 +803,22 @@ void write_output_file(const char* path, Span<const StringView> parts, bool exec
 String current_dir() {
     char b[4096];
     return getcwd(b, sizeof b) ? String(b) : String();
+}
+
+// The system libc used to bootstrap on Darwin has no /proc filesystem.
+// Keep the live kernel reference elsewhere so an in-progress Linux build
+// still opens its own image if the on-disk compiler is replaced.
+String executable_path() {
+#if defined(__APPLE__)
+    char path[1024];
+    u32 size = sizeof path;
+    if (_NSGetExecutablePath(path, &size) == 0) return path;
+    Vec<char> full(size);
+    if (_NSGetExecutablePath(full.data(), &size) == 0) return full.data();
+    return {};
+#else
+    return "/proc/self/exe";
+#endif
 }
 
 }

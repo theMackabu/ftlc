@@ -126,7 +126,7 @@ inline String entry_path(const Config& c, char kind, const Hash128& h) {
 inline String build_id(const Config& c) {
     static String memo;
     if (!memo.empty()) return memo;
-    int fd = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
+    int fd = open(executable_path().c_str(), O_RDONLY | O_CLOEXEC);
     struct stat st;
     if (fd < 0) return {};
     if (fstat(fd, &st) != 0) return close(fd), String();

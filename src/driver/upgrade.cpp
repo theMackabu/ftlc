@@ -300,9 +300,7 @@ inline int start(Session& ss) {
     if (ss.host != target_name())
         return fail("this ftlc compiles for %s but runs on %s: see https://rysana.com/ftlc", target_name(), ss.host);
     signal(SIGINT, on_signal), signal(SIGTERM, on_signal);
-    char exe[4096];
-    ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
-    ss.self.assign(exe, usize(std::max<ssize_t>(n, 0)));
+    ss.self = real_path(executable_path().c_str());
     if (ss.self.ends_with(" (deleted)")) ss.self.clear();
     ss.dir = ss.self.substr(0, ss.self.rfind('/'));
     return 0;
