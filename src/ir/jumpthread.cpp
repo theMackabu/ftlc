@@ -173,6 +173,22 @@ int above_edge(const Block* b, const Block* q, Visit visit) {
     }
     return -1;
 }
+i64 narrow_max(const Inst* x) {
+    if (x->op == Op::ZExt8 || (x->op == Op::Load && x->mem == Ty::I8 && !x->mem_signed)) return 0xFF;
+    if (x->op == Op::ZExt16 || (x->op == Op::Load && x->mem == Ty::I16 && !x->mem_signed)) return 0xFFFF;
+    return -1;
+}
+
+int decided_by_width(Op op, const Inst* x, const Inst* y) {
+    i64 max = narrow_max(x);
+    if (max < 0 || !y->is_const()) return -1;
+    bool wide = x->ty == Ty::I64;
+    i64 k = y->imm;
+    if (op == Op::Eq || op == Op::Ne) return u64(wide ? k : i64(u32(k))) > u64(max) ? op == Op::Ne : -1;
+    bool low = eval_compare(op, 0, k, wide);
+    return low == eval_compare(op, max, k, wide) ? low : -1;
+}
+
 bool two_way(const Block* at, const Inst* t) {
     return t->op == Op::CondBr && at->succs.size() == 2 && at->succs[0] != at->succs[1];
 }
@@ -374,7 +390,8 @@ bool value_on_edge(const Block* b, const Block* q, const Inst* v, int depth, i64
             }
             ops[k] = o;
         }
-        int r = decided_on_edge(b, q, nullptr, v->op, ops[0], ops[1]);
+        int r = decided_by_width(v->op, ops[0], ops[1]);
+        if (r < 0) r = decided_on_edge(b, q, nullptr, v->op, ops[0], ops[1]);
         if (r < 0 && ops[0]->op == Op::Phi && held_on_entry(ops[0], v->op, ops[1])) r = 1;
         if (r < 0 && ops[1]->op == Op::Phi && held_on_entry(ops[1], mirrored_compare(v->op), ops[0])) r = 1;
         return r >= 0 && (out = r, true);
@@ -576,9 +593,81 @@ static bool copy_joins_into_deciding_preds(Function& f, const Vec<Block*>& joins
     return any;
 }
 
+static bool absorb_merges_into_decisions(Function& f) {
+    auto only_merges = [](const Block* q) {
+        return q->insts.size() >= 2 && q->insts.back()->op == Op::Br && q->preds.size() >= 2
+            && q->count_leading(Op::Phi) + 1 == q->insts.size();
+    };
+    auto decides = [](const Block* b) {
+        const Inst* t = b->terminator();
+        if (b->preds.size() < 2 || b->insts.size() > max_decision + 1 || !t || t->op != Op::CondBr) return false;
+        const Inst* c = t->ops[0];
+        return defined_in(b, c) && (c->op == Op::Phi || (int_compare(c) && c->ops[1]->is_const()));
+    };
+    auto brings_constant = [](const Block* b, const Block* q, usize k) {
+        const Inst* c = b->terminator()->ops[0];
+        const Inst* v = c->op == Op::Phi ? c : c->ops[0];
+        if (v->op != Op::Phi || !defined_in(b, v)) return false;
+        v = v->ops[k];
+        return v->op == Op::Phi && defined_in(q, v) && any_of(v->ops, [](const Inst* o) { return o->is_const(); });
+    };
+    Vec<u32> uses;
+    bool any = false;
+    for (usize bi = 1; bi < f.blocks.size(); ++bi) {
+        Block* b = f.blocks[bi];
+        if (!decides(b)) continue;
+        for (usize k = 0; k < b->preds.size(); ++k) {
+            Block* q = b->preds[k];
+            if (q == b || q == f.blocks[0] || !only_merges(q) || !brings_constant(b, q, k)) continue;
+            if (uses.empty()) {
+                Vec<Block*> order(b->preds.begin(), b->preds.end());
+                compute_rpo(f);
+                count_operand_uses(f, uses);
+                bi = usize(b->rpo);
+                if (!std::equal(order.begin(), order.end(), b->preds.begin(), b->preds.end())) break;
+            }
+            bool ok = q->rpo < b->rpo;
+            for (usize i = 0; i < q->preds.size() && ok; ++i)
+                ok = q->preds[i]->rpo < q->rpo && !contains(b->preds, q->preds[i])
+                    && std::ranges::count(q->preds, q->preds[i]) == 1;
+            for (const Inst* v : q->phis()) {
+                u32 here = 0;
+                for (const Inst* phi : b->phis()) here += phi->ops[k] == v;
+                ok &= here == uses[v->id];
+            }
+            if (!ok) continue;
+            for (Inst* phi : b->phis()) {
+                Inst* v = phi->ops[k];
+                bool merged = defined_in(q, v);
+                for (usize i = 0; i < q->preds.size(); ++i) {
+                    Inst* x = merged ? v->ops[i] : v;
+                    add_operand(phi, x);
+                    ++uses[x->id];
+                }
+                --uses[v->id];
+            }
+            for (const Inst* v : q->phis())
+                for (const Inst* x : v->ops) --uses[x->id];
+            for (Block* p : q->preds) {
+                p->succs.replace(q, b);
+                b->preds.push_back(p);
+            }
+            q->preds.clear();
+            q->succs.clear();
+            q->truncate(0);
+            remove_pred(b, q);
+            any = true;
+            --k;
+        }
+    }
+    if (any) remove_unreachable(f);
+    return any;
+}
+
 #if FTLC_CUDA
 #include "cuda/ir/jumpthread.h"
 bool thread_decided_branches(Function& f, bool copy_joins, bool in_loops) {
+    bool absorbed = in_loops && absorb_merges_into_decisions(f);
     if (!in_loops) compute_rpo(f), compute_dominators(f), compute_loop_depth(f);
     auto excluded = [&](const Block* b) { return b == f.blocks[0] || (!in_loops && b->loop_depth > 0); };
     auto out_of_loop = [&](const Block* p) {
@@ -588,9 +677,11 @@ bool thread_decided_branches(Function& f, bool copy_joins, bool in_loops) {
     };
 #else
 bool thread_decided_branches(Function& f, bool copy_joins) {
+    bool absorbed = absorb_merges_into_decisions(f);
 #endif
     Vec<Block*> joins;
     bool folded = fold_edge_decided_compares(f, copy_joins ? &joins : nullptr);
+    folded |= absorbed;
     bool masked = !joins.empty() && copy_joins_into_deciding_preds(f, joins);
     folded |= masked;
     auto is_decision_block = [&](const Block* b) {

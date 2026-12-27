@@ -162,6 +162,7 @@ struct RegAllocConfig {
     RegMask clobber_mask;
     RegMask vector = 0;
     bool own_slots = false;
+    bool whole_costs = false;
     const Vec<i32>* clobbers = nullptr;
     const Vec<RegMask>* clobbers_of = nullptr;
     const Vec<KeptArg>* kept_args = nullptr;

@@ -750,6 +750,11 @@ bool fold_known_compares(Function& f) {
                 if (int r = known_range_compare(i); r >= 0) {
                     become_const(i, r);
                     changed = true;
+                } else if (i->op >= Op::Slt && i->op <= Op::Sge && x->ty == Ty::I32 && i->ops[1]->imm > 0
+                           && (x->op == Op::ZExt8 || (x->op == Op::Load && x->mem == Ty::I8 && !x->mem_signed))) {
+                    static constexpr Op unsigned_of[] = {Op::Ult, Op::Ule, Op::Ugt, Op::Uge};
+                    i->set_op(unsigned_of[int(i->op) - int(Op::Slt)]);
+                    changed = true;
                 } else if ((i->op == Op::Slt || i->op == Op::Sge) && i->ops[1]->imm == 0 && known_non_negative(x)) {
                     become_const(i, i->op == Op::Sge);
                     changed = true;

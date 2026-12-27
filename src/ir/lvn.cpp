@@ -322,7 +322,7 @@ void local_value_numbering(const Module& m, Function& f) {
         i32 epoch[TbaaClasses + 1], v0[TbaaClasses + 1];
     };
     TypedVersions tv{};
-    i32 nbv[TbaaClasses + 1]{}, bcount[TbaaClasses]{};
+    i32 nbv[TbaaClasses + 1]{}, local_v[TbaaClasses + 1]{}, bcount[TbaaClasses + 1]{};
     Vec<Pair<i32*, i32>> ver_undo;
     ver_undo.reserve(nkeys);
     auto bump = [&](i32& v) {
@@ -373,7 +373,7 @@ void local_value_numbering(const Module& m, Function& f) {
     };
     Vec<BasedWrite> based_writes;
     Vec<u32> based_at;
-    constexpr u32 based_classes = 1u << TbaaI16 | 1u << TbaaI32 | 1u << TbaaI64 | 1u << TbaaPtr | 1u << TbaaHdr;
+    constexpr u32 based_classes = 1u << TbaaAny | 1u << TbaaI16 | 1u << TbaaI32 | 1u << TbaaI64 | 1u << TbaaPtr | 1u << TbaaHdr;
     auto based_form = [&](Inst* addr, u8 tb, BaseOffset<Inst>& bo) {
         if (!(based_classes >> tb & 1) || ai.class_of(addr) != AliasInfo::unknown_class) return false;
         bo = base_offset(addr);
@@ -422,7 +422,7 @@ void local_value_numbering(const Module& m, Function& f) {
             if (writes && i->op == Op::Call) ai.for_each_passed_class(i, local);
             if (i->op == Op::Store || i->op == Op::MemCopy) {
                 if (i->op == Op::Store) nkeys += i->ops[1]->is_const() ? 3 + max_narrowed : 2;
-                max_cells += 9;
+                max_cells += 18;
                 i32 c = ai.class_of(i->ops[0]);
                 if (!ai.addressable(c) && ai.escapes(c)) writes_of[sb].mem |= 4;
                 BaseOffset<Inst> bo;
@@ -453,12 +453,12 @@ void local_value_numbering(const Module& m, Function& f) {
         i32 nb = 0;
         for (const BasedWrite& bw : based_writes)
             if (base_ix[bw.base->id] < 0) base_ix[bw.base->id] = nb++;
-        own.assign(usize(nb) * TbaaClasses, 0);
-        max_cells += based_writes.size() * 9;
+        own.assign(usize(nb) * (TbaaClasses + 1), 0);
+        max_cells += based_writes.size() * 18;
     }
     auto own_of = [&](Inst* b, u8 tb) -> i32* {
         usize id = usize(b->id);
-        return id < base_ix.size() && base_ix[id] >= 0 ? &own[usize(base_ix[id]) * TbaaClasses + tb]
+        return id < base_ix.size() && base_ix[id] >= 0 ? &own[usize(base_ix[id]) * (TbaaClasses + 1) + tb]
                                                        : nullptr;
     };
     ScopedValueTable table(nkeys);
@@ -499,7 +499,8 @@ void local_value_numbering(const Module& m, Function& f) {
                     region_based.push_back(u32(x->id));
                 } else {
                     for (u32 k = based_at[x->id]; k < based_at[x->id + 1]; ++k)
-                        region_types |= u16(1u << based_writes[k].tb);
+                        if (based_writes[k].tb == TbaaAny) w |= 1;
+                        else region_types |= u16(1u << based_writes[k].tb);
                 }
             }
             for (i32 c : bw.classes)
@@ -553,9 +554,13 @@ void local_value_numbering(const Module& m, Function& f) {
         }
         bump_typed_raw(tv.epoch, tb);
         bump_typed_raw(tv.v0, tb);
-        for (i64 cell = off >> 2; cell <= last_cell(off, w); ++cell) bump(cells[bcell_key(tb, b, cell)]);
-        count(bcount[tb]);
-        count(*o);
+        auto write_as = [&](u8 t) {
+            for (i64 cell = off >> 2; cell <= last_cell(off, w); ++cell) bump(cells[bcell_key(t, b, cell)]);
+            count(bcount[t]);
+            count(o[i32(t) - i32(tb)]);
+        };
+        if (tb == TbaaAny) write_as(untyped);
+        else write_as(tb), write_as(TbaaAny);
     };
     auto strided = [&](Inst* addr, i64* fc) -> i64 {
         i64 st = ai.stride_of(addr, fc);
@@ -603,11 +608,15 @@ void local_value_numbering(const Module& m, Function& f) {
         lo = hi = 0;
         if (o) {
             i64 a = site.boff >> 2, b = (site.boff + site.bw - 1) >> 2;
-            lo = cells.find(bcell_key(tb, site.bbase, a));
-            hi = b == a ? lo : cells.find(bcell_key(tb, site.bbase, b));
+            auto at = [&](i64 cell) {
+                return max(cells.find(bcell_key(tb, site.bbase, cell)), cells.find(bcell_key(untyped, site.bbase, cell)));
+            };
+            lo = at(a);
+            hi = b == a ? lo : at(b);
         }
         shared = typed_ver(nbv, tb);
-        vc = bcount[tb] - (o ? *o : 0);
+        if (!ai.arg_based(site.addr)) shared = max(shared, i64(typed_ver(local_v, tb)));
+        vc = bcount[tb] + bcount[untyped] - (o ? *o + o[i32(untyped) - i32(tb)] : 0);
     };
     auto load_key = [&](Inst* addr, Ty mem, bool mem_signed, Ty ty, u8 tb, KeySite& site) {
         i32 c = ai.class_of(addr);
@@ -674,7 +683,7 @@ void local_value_numbering(const Module& m, Function& f) {
             k.imm = (k.imm & 31) | 32 | 64 | (shared & 0xFFFFFFF) << 8 | (vc & 0xFFFFFFF) << 36;
             return k;
         }
-        if (site.c == AliasInfo::unknown_class) k.b = k.c = typed_ver(tv.v0, tb);
+        if (site.c == AliasInfo::unknown_class) k.imm &= 31, k.b = k.c = typed_ver(tv.v0, tb);
         if (ai.escapes(site.c) && ai.addressable(site.c))
             k.imm = (k.imm & ~(i64{0xFFFFFFF} << 8)) | (i64(typed_ver(tv.epoch, tb)) & 0xFFFFFFF) << 8;
         return k;
@@ -759,7 +768,9 @@ void local_value_numbering(const Module& m, Function& f) {
             bump(versions[c].for_t);
             bump_vepoch(c);
         }
-        if (ai.addressable(c)) bump_typed(tv.v0, tb);
+        if (!ai.addressable(c)) return;
+        if (have_based && ai.is_local_class(c)) bump_typed_raw(tv.v0, tb), bump_typed_raw(local_v, tb);
+        else bump_typed(tv.v0, tb);
     };
     bool changed = false;
     Vec<Inst*> new_consts;

@@ -999,22 +999,26 @@ static inline unsigned long __ftl_word(const void* p) {
 }
 #if !defined(__aarch64__)
 __attribute__((pure)) unsigned long strlen(const char* s) {
-  const char* p = s;
-  for (; (unsigned long)p & 7; p++)
-    if (!*p) return (unsigned long)(p - s);
-  while (!__ftl_zeros(__ftl_word(p))) p += 8;
-  while (*p) p++;
-  return (unsigned long)(p - s);
+  unsigned long off = (unsigned long)s & 7, z;
+  const char* p = s - off;
+  for (z = __ftl_zeros(__ftl_word(p) | ((1UL << off * 8) - 1)); !z; z = __ftl_zeros(__ftl_word(p))) p += 8;
+  return (unsigned long)(p - s) + ((unsigned long)__builtin_ctzll(z) >> 3);
 }
 __attribute__((pure)) void* memchr(const void* s, int c, unsigned long n) {
-  const unsigned char* p = (const unsigned char*)s;
-  unsigned long cc = (unsigned char)c * 0x0101010101010101UL;
-  for (; n && ((unsigned long)p & 7); n--, p++)
-    if (*p == (unsigned char)c) return (void*)p;
-  for (; n >= 8 && !__ftl_zeros(__ftl_word(p) ^ cc); n -= 8) p += 8;
-  for (; n; n--, p++)
-    if (*p == (unsigned char)c) return (void*)p;
-  return 0;
+  if (!n) return 0;
+  unsigned long off = (unsigned long)s & 7, cc = (unsigned char)c * 0x0101010101010101UL;
+  const unsigned char* p = (const unsigned char*)s - off;
+  unsigned long x = (__ftl_word(p) ^ cc) | ((1UL << off * 8) - 1);
+  for (n = n + off < n ? ~0UL : n + off;; n -= 8) {
+    unsigned long z = __ftl_zeros(x);
+    if (z) {
+      unsigned long i = (unsigned long)__builtin_ctzll(z) >> 3;
+      return i < n ? (void*)(p + i) : 0;
+    }
+    if (n <= 8) return 0;
+    p += 8;
+    x = __ftl_word(p) ^ cc;
+  }
 }
 __attribute__((pure)) void* memrchr(const void* s, int c, unsigned long n) {
   const unsigned char* p = (const unsigned char*)s;

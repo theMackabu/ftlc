@@ -159,6 +159,13 @@ struct MemoryWrites {
     };
     mutable Vec<Precise> precise;
     mutable usize precise_sorted = 0;
+    struct Based {
+        const Inst* base;
+        i64 lo, hi;
+        u8 tbaa;
+    };
+    Vec<Based> based;
+    static constexpr usize max_based = 32;
     Vec<const Inst*> owners;
     Shared<MemoryWrites> rest;
 

@@ -236,7 +236,7 @@ class FuncAlloc {
                     for (usize j = 0; j < i->ops.size(); ++j) {
                         Inst* o = i->ops[j];
                         if (t().folded(o->id)) continue;
-                        f32 ew = weight_of(b->preds[j]);
+                        f32 ew = edge_weight(b->preds[j], b);
                         LiveInterval& oi = intervals_[o->id];
                         oi.weight += t().cheap_remat(o) ? ew * 0.25f : ew;
                         oi.copy_weight += ew;
@@ -433,7 +433,7 @@ class FuncAlloc {
                     if (i->op == Op::Phi) {
                         for (usize k = 0; k < i->ops.size(); ++k)
                             if (in_stamp[x->preds[k]->id] == gen)
-                                use(i->ops[k], weight_of(x->preds[k]));
+                                use(i->ops[k], edge_weight(x->preds[k], x));
                             else use(i->ops[k], 0);
                     } else if (!t().folded(i->id)) {
                         t().for_each_use(i, [&](Inst* o) { use(o, bw); });
@@ -450,10 +450,10 @@ class FuncAlloc {
             LiveRanges lr = region_ranges(body);
             int depth_out = max(h->loop_depth - 1, 0);
             f32 w = 2.0f * depth_weight(depth_out);
-            if (measured_ || Target::freq_weights) {
+            if (use_freq_weights()) {
                 w = 0;
                 for (Block* p : h->preds)
-                    if (in_stamp[p->id] != gen) w += 2.0f * weight_of(p);
+                    if (in_stamp[p->id] != gen) w += 2.0f * edge_weight(p, h);
             }
             for_each_live_in(h, [&](usize v) {
                 if (v >= n || (cover_stamp[v] == gen && enclosing[v] < 0)) return;
@@ -865,6 +865,7 @@ class FuncAlloc {
         from_def_list_.clear(), any_def_slot_ = false;
         set_save_costs(0);
         if (!opt_ && (n_spills_ = local_scan(intervals_, cfg, loc_)) >= 0) return t().finish_allocation();
+        cfg.whole_costs = Target::freq_weights;
         usize n0 = intervals_.size();
         n_spills_ = linear_scan(intervals_, cfg, loc_);
         if (!opt_) return t().finish_allocation();
@@ -902,6 +903,10 @@ class FuncAlloc {
     SplitInfo split_info_;
     f32 block_freq(const Block* b) const { return max(freq_of(f_, b).freq, 1.0f / 64); }
     f32 loop_freq(const Block* b) const { return freq_of(f_, b).loop_freq; }
+    bool use_freq_weights() const { return measured_ || (Target::freq_weights && opt_); }
+    f32 edge_weight(const Block* p, const Block* s) {
+        return Target::freq_weights && opt_ ? edge_freq(p, s) : weight_of(p);
+    }
     f32 weight_of(const Block* b) {
         f32 w = depth_weight(b->loop_depth);
         if (!opt_) return w;
@@ -1034,7 +1039,7 @@ class FuncAlloc {
         need_block_freq();
         usize k = 0;
         for (Block* b : f_.blocks) {
-            f32 f = measured_ ? block_freq(b) : max(loop_freq(b), 0.0625f) * depth_weight(b->loop_depth);
+            f32 f = use_freq_weights() ? block_freq(b) : max(loop_freq(b), 0.0625f) * depth_weight(b->loop_depth);
             while (k < call_positions_.size() && call_positions_[k] < block_from_[b->id]) ++k;
             for (; k < call_positions_.size() && call_positions_[k] < block_to_[b->id]; ++k) {
                 call_freq_[k] = f;

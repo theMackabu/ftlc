@@ -759,6 +759,11 @@ void MemoryWrites::add_one(const AliasInfo& ai, const Inst* i) {
                     root_writes |= m;
                     escaping_types |= tb;
                     escaping_global_types |= tb;
+                } else if (i->op == Op::Store && ty_size(i->mem) && based.size() < max_based) {
+                    auto [base, off] = base_offset(static_cast<const Inst*>(i->ops[0]));
+                    i64 end = 0;
+                    if (__builtin_add_overflow(off, i64(ty_size(i->mem)), &end)) unknown = true;
+                    else based.push_back({base, off, end, i->tbaa});
                 } else if (tb != tbaa_bit(TbaaAny)) {
                     typed_unknown |= tb;
                 } else {
@@ -799,6 +804,14 @@ bool MemoryWrites::clobbers_load(const AliasInfo& ai, const Inst* load) const {
     u32 seen = load->tbaa == TbaaAny ? ~0u : tbaa_bit(load->tbaa) | tbaa_bit(TbaaAny);
     if (!calls && !(store_types & seen)) return false;
     bool unk = unknown || (typed_unknown & seen);
+    if (!unk && !based.empty()) {
+        auto [base, off] = base_offset(static_cast<const Inst*>(load->ops[0]));
+        i64 w = ty_size(load->mem);
+        unk = any_of(based, [&](const Based& s) {
+            if (!(seen & tbaa_bit(s.tbaa))) return false;
+            return !w || s.base != base || !(ends_by(off, w, s.lo) || off >= s.hi);
+        });
+    }
     i32 c = ai.class_of(load->ops[0]);
     if (c == AliasInfo::unknown_class) {
         u64 m = ai.roots_of(load->ops[0]);

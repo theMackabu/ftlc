@@ -1699,6 +1699,9 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
     constexpr u32 template_limit = 100;
     constexpr u32 single_site_limit = 400;
     constexpr u32 single_site_loop_limit = 1200;
+    constexpr u32 single_escape_limit = 1000;
+    constexpr u32 same_object_limit = 6000;
+    constexpr u32 same_object_growth = 800;
     constexpr u32 loop_callee_live_limit = 14;
     constexpr u32 loop_callee_pressure_limit = 18;
     constexpr u32 caller_cap = 4000;
@@ -1719,6 +1722,14 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
         for (usize a = 0; a < c->ops.size() && a < 64; ++a)
             if (c->ops[a]->op == Op::Const || c->ops[a]->op == Op::StrAddr) k |= u64{1} << a;
         return k;
+    };
+    auto passes_scalar_local = [](const Inst* c) {
+        return any_of(c->ops, [](const Inst* o) { return o->op == Op::Alloca && o->imm <= 8; });
+    };
+    auto same_object = [](const Function* f, const Inst* c) {
+        if (c->ops.empty() || !c->callee->in_class) return false;
+        const Inst* o = c->ops[0];
+        return o->op == Op::Alloca || (f->in_class && o->op == Op::Arg && o->imm == 0);
     };
     auto ranged_args = [&](const Inst* c) {
         u64 k = constant_args(c);
@@ -2472,6 +2483,8 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
                                       : (gs <= max(always_inline_cost, size >= cap ? call_cost(c, g) : 0u)
                                          && !never_returns(g))
                         || (size < cap && gs <= cold_inline_cost && !recursive[gi] && !never_returns(g))
+                        || (size < cap && gs <= single_escape_limit && !recursive[gi] && !never_returns(g) && !g->is_runtime
+                            && sites(g) == 1 && !f->always_inline && g->written_params && passes_scalar_local(c))
                         || (size < cap && !site_cold()
                             && (gs <= (g->declared_inline && !g->weak_inline ? hinted_limit
                                        : g->tmpl_inst || (float_leaf[gi] && !g->is_runtime) ? template_limit
@@ -2528,6 +2541,11 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
                 if (!ok && !vector_only && (g->always_inline || ai_chain) && !recursive[gi] && gs <= always_attr_limit
                     && size < always_attr_caller_cap)
 #endif
+                    ok = true;
+                if (!ok && !vector_only && !recursive[gi] && !recursive[id(f)] && !g->is_runtime && !never_returns(g)
+                    && !f->always_inline && size < loop_caller_cap && same_object(f, c)
+                    && (sites(g) == 1 ? gs <= same_object_limit
+                                      : gs <= member_few_limit && sites(f) == 1 && sites(g) * i64(gs) <= same_object_growth))
                     ok = true;
                 if (!ok && !vector_only && g->in_class
                     && gs <= (sites(g) <= member_few_sites ? member_few_limit : member_loop_limit)
