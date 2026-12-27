@@ -127,9 +127,10 @@ inline String build_id(const Config& c) {
     struct stat st;
     if (fd < 0) return {};
     if (fstat(fd, &st) != 0) return close(fd), String();
+    auto mt = Track::modified_time(st), ct = Track::change_time(st);
     String key = std::to_string(st.st_dev) + "-" + std::to_string(st.st_ino) + "-" + std::to_string(st.st_size) + "-"
-        + std::to_string(st.st_mtim.tv_sec) + "." + std::to_string(st.st_mtim.tv_nsec) + "-"
-        + std::to_string(st.st_ctim.tv_sec) + "." + std::to_string(st.st_ctim.tv_nsec);
+        + std::to_string(mt.tv_sec) + "." + std::to_string(mt.tv_nsec) + "-"
+        + std::to_string(ct.tv_sec) + "." + std::to_string(ct.tv_nsec);
     String path = c.dir + "/id/" + key, id;
     if (read_regular_file(path, id) && id.size() == 32) return close(fd), memo = id;
     String exe;
@@ -366,9 +367,10 @@ inline void evict(const Config& c) {
     u64 total = 0, packs = 0;
     for_each_entry(c, [&](char kind, StringView name, const String& p, const struct stat& st) {
         if (!S_ISREG(st.st_mode)) return;
-        if (name[0] == '.' && st.st_mtim.tv_sec + 3600 > std::time(nullptr)) return;
+        auto mt = Track::modified_time(st);
+        if (name[0] == '.' && mt.tv_sec + 3600 > std::time(nullptr)) return;
         files[kind == 'p'].push_back(
-            {p, st.st_mtim.tv_sec * 1000000000 + st.st_mtim.tv_nsec, u64(st.st_size)});
+            {p, mt.tv_sec * 1000000000 + mt.tv_nsec, u64(st.st_size)});
         total += u64(st.st_size);
         if (kind == 'p') packs += u64(st.st_size);
     });

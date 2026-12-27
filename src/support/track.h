@@ -18,11 +18,29 @@ struct Entry {
     String value;
 };
 
+// Darwin's system headers use the BSD member names. FTLC supplies
+// its own POSIX layout even when targeting macOS.
+inline timespec modified_time(const struct stat& st) {
+#if defined(__APPLE__) && !defined(__FTLC__)
+    return st.st_mtimespec;
+#else
+    return st.st_mtim;
+#endif
+}
+inline timespec change_time(const struct stat& st) {
+#if defined(__APPLE__) && !defined(__FTLC__)
+    return st.st_ctimespec;
+#else
+    return st.st_ctim;
+#endif
+}
+
 inline String stat_sig(const char* path, bool settled) {
     struct stat st;
     if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return "";
-    i64 m = i64(st.st_mtim.tv_sec) * 1000000000 + st.st_mtim.tv_nsec;
-    i64 c = i64(st.st_ctim.tv_sec) * 1000000000 + st.st_ctim.tv_nsec;
+    auto mt = modified_time(st), ct = change_time(st);
+    i64 m = i64(mt.tv_sec) * 1000000000 + mt.tv_nsec;
+    i64 c = i64(ct.tv_sec) * 1000000000 + ct.tv_nsec;
     if (settled) {
         struct timespec now;
         clock_gettime(CLOCK_REALTIME, &now);

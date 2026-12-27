@@ -1,0 +1,30 @@
+#!/bin/bash
+# Verify a source bootstrap from a system C++ compiler, without a seed.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+case "$(uname -s)-$(uname -m)" in
+  Darwin-arm64) target=a64-macos; defs=(-DFTL_ARCH_A64 -DFTL_OS_MACOS);;
+  Linux-aarch64|Linux-arm64) target=a64-linux; defs=(-DFTL_ARCH_A64 -DFTL_OS_LINUX);;
+  Linux-x86_64) target=x64-linux; defs=(-DFTL_ARCH_X64 -DFTL_OS_LINUX);;
+  *) echo "unsupported bootstrap host" >&2; exit 2;;
+esac
+dir=$(mktemp -d "${TMPDIR:-/tmp}/ftlc-bootstrap.XXXXXXXX")
+trap 'rm -rf "$dir"' EXIT
+mkdir -p "$dir/gen" "$dir/second" "$dir/third"
+export FTLC_NOCACHE=1
+cxx=${CXX:-c++}
+flags=(-std=c++23 -fsigned-char -w -Isrc -I"$dir/gen" "${defs[@]}")
+host=(-O0 -Wno-narrowing "${flags[@]}")
+"$cxx" "${host[@]}" src/tools/mkembed.cpp -o "$dir/mkembed"
+"$dir/mkembed" src "$dir/gen" "$target"
+"$cxx" "${host[@]}" src/tools/mkimage.cpp -o "$dir/mkimage"
+"$dir/mkimage" "$dir/gen/libimage.bin" "$dir/gen/libimage_embed.cpp"
+"$cxx" "${host[@]}" src/unity.cpp -o "$dir/stage0"
+if [[ $target == x64-linux ]]; then flags+=(-march=x86-64); fi
+"$dir/stage0" "${flags[@]}" -O3 src/unity.cpp -o "$dir/stage1"
+"$dir/stage1" "${flags[@]}" -O3 src/unity.cpp -o "$dir/second/ftlc"
+"$dir/second/ftlc" "${flags[@]}" -O3 src/unity.cpp -o "$dir/third/ftlc"
+cmp "$dir/second/ftlc" "$dir/third/ftlc"
+"$dir/third/ftlc" -O0 tests/a64-immediate.c -o "$dir/check"
+"$dir/check"
+echo "$target bootstrap passed, stages 2 and 3 are identical"

@@ -29,7 +29,9 @@ char* map_aligned_chunks(usize n) {
     uptr at = reinterpret_cast<uptr>(m), aligned = (at + size - 1) & ~(size - 1);
     if (aligned > at) munmap(m, aligned - at);
     munmap(reinterpret_cast<void*>(aligned + len), at + size - aligned);
+#ifdef MADV_HUGEPAGE
     madvise(reinterpret_cast<void*>(aligned), len, MADV_HUGEPAGE);
+#endif
     return reinterpret_cast<char*>(aligned);
 }
 void* map_chunk() {
@@ -383,8 +385,9 @@ static int address_space_jobs() {
 int jobs() {
     if (!job_count && job_request) job_count = min(job_request, address_space_jobs());
     if (!job_count) {
-        CpuMask m{};
         int cpus = 0, cores = 0;
+#if defined(__linux__) || defined(__FTLC__)
+        CpuMask m{};
         if (sched_getaffinity(0, sizeof m, reinterpret_cast<cpu_set_t*>(m.data())) == 0) {
             int first = -1;
             for (usize w = 0; w < m.size(); ++w) {
@@ -402,6 +405,7 @@ int jobs() {
             for (usize w = 0; w < m.size(); ++w) per_core += std::popcount(s[w] & m[w]);
             cores = per_core > 1 ? (cpus + per_core - 1) / per_core : cpus;
         }
+#endif
         if (cpus <= 0) cores = cpus = int(std::thread::hardware_concurrency());
         if (int q = cgroup_cpus(); q > 0 && (cpus <= 0 || q < cpus)) cpus = q, cores = min(cores, q);
         const char* e = std::getenv("FTLC_JOBS");

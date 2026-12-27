@@ -46,6 +46,29 @@ g++ $flags -O0 -w src/unity.cpp -o build/stage0
 build/stage0 $flags -O3 -w src/unity.cpp -o build/stage1
 ```
 
+### Bootstrapping on Apple silicon
+
+The system Clang from recent Xcode Command Line Tools can build the first
+native compiler. Use C++23 and signed plain `char`. The commands below
+start at the repository root and keep the generated files under `build/`.
+
+```sh
+gen=build/gen/a64-macos
+mkdir -p "$gen"
+flags="-std=c++23 -fsigned-char -DFTL_ARCH_A64 -DFTL_OS_MACOS -Isrc -I$gen"
+clang++ $flags -O0 -w src/tools/mkembed.cpp -o build/mkembed
+build/mkembed src "$gen" a64-macos
+clang++ $flags -O0 -w -Wno-narrowing src/tools/mkimage.cpp -o build/mkimage
+build/mkimage "$gen/libimage.bin" "$gen/libimage_embed.cpp"
+clang++ $flags -O0 -w -Wno-narrowing src/unity.cpp -o build/stage0
+FTLC_NOCACHE=1 build/stage0 $flags -O3 -w src/unity.cpp -o build/ftlc
+```
+
+Use `CXX=clang++ tests/bootstrap.sh` to check the full bootstrap in a
+temporary directory. It compares stages two and three byte for byte and
+runs a program built by the last stage. The same check supports native
+arm64 and x86-64 Linux with a compatible system C++ compiler.
+
 ## Other targets
 
 Targets: `x64-linux`, `a64-linux`, `a64-macos`, `x64-windows`, `wasm64-wasi`, `wasm32-wasi`. For example

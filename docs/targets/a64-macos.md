@@ -3,6 +3,7 @@
 Experimental: macOS 11 or later on Apple silicon (no Intel Macs, no iOS).
 
 - Output: a signed Mach-O executable.
+- You can [bootstrap from source with system Clang](../build.md#bootstrapping-on-apple-silicon) on Apple silicon.
 - Programs see FTLC's own C library; Linux-only calls (`epoll`, `inotify`, ...) are compile errors.
 - Apple's framework headers (AppKit, Foundation, `<dispatch/dispatch.h>`) do not compile.
 - `int64_t` is `long` (Apple: `long long`); `long double` is 8 bytes.
