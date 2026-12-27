@@ -33,6 +33,7 @@ enum class Tok : u8 {
 #undef X
     EmbedLit,
     PluginLit,
+    KwDefer,
     Count
 };
 

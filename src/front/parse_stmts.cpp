@@ -899,6 +899,7 @@ Stmt* Parser::asm_blob(
         test->expr = bin(ExprKind::Eq, cmp_type(), slot(goto_slot), int_lit(i64(k + 1), long_type, loc));
         test->body = mk_stmt(StmtKind::Goto, loc);
         test->body->label = labels[k];
+        if (defer_enabled()) test->body = direct_goto(test->body);
         b->list().push_back(test);
     }
     return b;
@@ -1338,6 +1339,7 @@ Expr* Parser::vla_elems_call(Var* v, bool destroy, SrcLoc loc) {
 }
 
 Stmt* Parser::destroy_live(const LiveObj& o) {
+    if (o.deferred) return o.deferred;
     if (!o.cleanup && o.v->dtor_flag && o.v->is_temp) {
         Stmt* s = destroy_var(o.v);
         s->expr = if_flag(o.v->dtor_flag, s->expr, o.v->loc);
@@ -1359,7 +1361,10 @@ Stmt* Parser::destroy_live(const LiveObj& o) {
 void Parser::emit_destroys(u32 above, bool pop, Vec<Stmt*>& out) {
     usize i = live_.size();
     usize end = i;
-    while (i > 0 && live_[i - 1].depth > above) --i;
+    while (i > 0 && live_[i - 1].depth > above) {
+        const LiveObj& o = live_[--i];
+        if (o.in_defer) fatal(o.deferred->loc, "cannot jump out of a defer statement");
+    }
     if (i == end) return;
     Vec<LiveObj> dying(live_.begin() + i, live_.end());
     for (usize k = dying.size(); k-- > 0;) {
@@ -2774,19 +2779,47 @@ bool Parser::bypass_ill_formed(Var* v, bool dtor) {
     }();
 }
 
+Stmt* Parser::direct_goto(Stmt* s) {
+    if (live_.empty() && !cxx() && in_runtime()) return s;
+    Stmt* b = live_.empty() ? s : block_of({s}, s->loc);
+    GotoSite g{fn_, u32(s->label), b, live_, scope_vars()};
+    auto& labels = label_live_[fn_];
+    if (auto seen = labels.find(g.label); seen != labels.end()) goto_destroys(g, seen->second, label_vars_[fn_][g.label]);
+    else pending_gotos_[fn_][g.label].push_back(std::move(g));
+    return b;
+}
+
+// Computed gotos share one dispatch table. Its destinations must all be
+// in the same defer region as the jump, including forward label references.
+void Parser::check_defer_jumps() {
+    auto sites = indirect_gotos_.find(fn_);
+    if (sites == indirect_gotos_.end()) return;
+    for (u32 label : fn_->label_addrs) {
+        Stmt* active = nullptr;
+        for (const LiveObj& o : label_live_[fn_][label]) {
+            if (o.in_defer) fatal(o.deferred->loc, "indirect goto may enter a defer statement");
+            if (o.deferred) active = o.deferred;
+        }
+        for (auto [loc, from] : sites->second)
+            if (from != active) fatal(loc, "indirect goto may cross a defer statement");
+    }
+    indirect_gotos_.erase(sites);
+}
+
 void Parser::goto_destroys(GotoSite& g, const Vec<LiveObj>& at_label, const Vec<Var*>& label_vars) {
     Vec<Stmt*> ds;
     const usize live_shared = usize(std::ranges::mismatch(g.live, at_label, [](const LiveObj& a, const LiveObj& b) {
-        return a.v == b.v && a.cleanup == b.cleanup;
+        return a.same_scope(b);
     }).in1 - g.live.begin());
     for (usize i = g.live.size(); i-- > live_shared;) {
         const LiveObj& o = g.live[i];
         if (o.exc_only) continue;
-        bool kept = any_of(at_label, [&](const LiveObj& l) {
-            return l.v == o.v && l.cleanup == o.cleanup;
-        });
+        bool kept = any_of(at_label, [&](const LiveObj& l) { return l.same_scope(o); });
+        if (!kept && o.in_defer) fatal(g.block->loc, "goto leaves a defer statement");
         if (!kept) ds.push_back(destroy_live(o));
     }
+    for (const LiveObj& l : std::span(at_label).subspan(live_shared))
+        if (l.deferred) fatal(g.block->loc, "goto enters or bypasses a defer statement");
     auto crosses = [&](Var* l) {
         StringView n = interner().name(g.label), v = interner().name(l->name);
         fatal(g.block->loc, "jump to label '{}' crosses initialization of '{}'", n,
@@ -3493,6 +3526,22 @@ Stmt* Parser::statement_inner() {
     switch (t.kind) {
         case Tok::LBrace: return block();
         case Tok::Semi: next(); return mk_stmt(StmtKind::Empty, loc);
+        case Tok::KwDefer: {
+            next();
+            if (starts_decl() || (is(Tok::Ident) && peek(1).kind == Tok::Colon))
+                fatal(peek().loc(), "expected an unlabeled statement after '_Defer'");
+            // While parsing, the entry is a scope boundary for jumps. Once
+            // armed, it participates in ordinary reverse-order destruction.
+            Stmt* action = mk_stmt(StmtKind::Block, loc);
+            usize labels = body_labels_.size();
+            live_.push_back({nullptr, depth()});
+            live_.back().deferred = action;
+            live_.back().in_defer = true;
+            action->list().push_back(scoped_statement());
+            live_.back().in_defer = false;
+            if (body_labels_.size() != labels) prog_.deferred_labels.insert(action);
+            return mk_stmt(StmtKind::Empty, loc);
+        }
         case Tok::KwIf: {
             next();
             bool elif = exchange(dup_elif_, false);
@@ -3933,6 +3982,9 @@ Stmt* Parser::statement_inner() {
                 for (Var* v : scope_vars(switch_depth_.back() + 1))
                     if (StringView n = interner().name(v->name); bypass_ill_formed(v, true))
                         fatal(lloc, "jump to case label crosses initialization of '{}'", n);
+                for (const LiveObj& l : live_)
+                    if (l.deferred && l.depth > switch_depth_.back())
+                        fatal(lloc, "switch enters or bypasses a defer statement");
                 if (!vla_types_.empty()) [[unlikely]]
                     for (const LiveObj& l : live_)
                         if (l.cleanup && l.depth > switch_depth_.back() && vla_types_.contains(l.v)) {
@@ -3960,18 +4012,27 @@ Stmt* Parser::statement_inner() {
         case Tok::KwGoto: {
             next();
             Stmt* s = mk_stmt(StmtKind::Goto, loc);
-            if (accept(Tok::Star))
-                s->expr = rvalue(expression());
-            else s->label = label_sym(expect(Tok::Ident).sym), body_label_uses_.push_back({u32(s->label), loc});
+            if (accept(Tok::Star)) {
+                if (defer_enabled() && is(Tok::AmpAmp) && peek(1).kind == Tok::Ident && peek(2).kind == Tok::Semi) {
+                    next(); // goto *&&label has a single, statically known target
+                } else {
+                    s->expr = rvalue(expression());
+                    expect(Tok::Semi);
+                    if (defer_enabled()) {
+                        Stmt* active = nullptr;
+                        for (const LiveObj& o : live_) {
+                            if (o.in_defer) fatal(loc, "indirect goto inside a defer statement is unsupported");
+                            if (o.deferred) active = o.deferred;
+                        }
+                        indirect_gotos_[fn_].push_back({loc, active});
+                    }
+                    return s;
+                }
+            }
+            s->label = label_sym(expect(Tok::Ident).sym);
+            body_label_uses_.push_back({u32(s->label), loc});
             expect(Tok::Semi);
-            if (s->expr || (live_.empty() && !cxx() && in_runtime())) return s;
-            Stmt* b = s;
-            if (!live_.empty()) b = block_of({s}, loc);
-            GotoSite g{fn_, u32(s->label), b, live_, scope_vars()};
-            UnorderedMap<u32, Vec<LiveObj>>& labels = label_live_[fn_];
-            if (auto seen = labels.find(g.label); seen != labels.end()) goto_destroys(g, seen->second, label_vars_[fn_][g.label]);
-            else pending_gotos_[fn_][g.label].push_back(std::move(g));
-            return b;
+            return direct_goto(s);
         }
         case Tok::Ident:
             if (peek(1).kind == Tok::Colon && !(cxx() && peek(2).kind == Tok::Colon)) {

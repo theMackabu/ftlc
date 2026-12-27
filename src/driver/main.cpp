@@ -251,6 +251,7 @@ struct Options {
     bool reactor = false;
     bool c_before_c23 = false;
     bool gnu89_inline = false;
+    bool defer_ts = false;
     bool compile_only = false;
     bool syntax_only = false;
     u8 test_crash = 0;
@@ -424,6 +425,7 @@ constexpr Pair<const char*, const char*> help_topics[] = {
      "-fstrict-std\tgive libstdc++'s hash values and glibc's random\n"
      "\tnumber sequence (the standard leaves both open)\n"
      "-fno-gnuc-macros\tdo not define __GNUC__ and the other GCC macros\n"
+     "-fdefer-ts\tenable C _Defer and <stddefer.h> (TS 25755)\n"
      "-fcontracts\tC++26 contracts (experimental)\n"
      "-pthread\tdefine _REENTRANT (threads need nothing else)\n"},
     {"warnings",
@@ -988,7 +990,7 @@ Options parse_args(int argc, char** argv) {
                  || f_switch("delete-null-pointer-checks", o.link.delete_null_checks) || f_switch("wrapv", o.link.wrapv)
                  || f_switch("strict-overflow", o.link.wrapv, false) || f_switch("rounding-math", o.link.rounding_math)
                  || f_switch("unsigned-char", o.link.unsigned_char) || f_switch("signed-char", o.link.unsigned_char, false)
-                 || f_switch("gnu89-inline", o.gnu89_inline)
+                 || f_switch("gnu89-inline", o.gnu89_inline) || f_switch("defer-ts", o.defer_ts)
                  || f_switch("common", o.link.common)) {
         } else if (a == "-fstack-protector" || a == "-fstack-protector-strong" || a == "-fstack-protector-all"
                    || a == "-fno-stack-protector") {
@@ -1805,7 +1807,7 @@ struct Unit {
     Vec<Pair<String, String>> macro_prefix_map;
     Vec<String> headers;
     String defs, undefs;
-    bool c_before_c23 = false, gnu89_inline = false, zmm = false;
+    bool c_before_c23 = false, gnu89_inline = false, zmm = false, defer_ts = false;
     u8 contracts = 0;
     u32 quote_count = 0;
     int opt_level = 0;
@@ -1998,6 +2000,8 @@ String asm_preprocess(const Options& opt, const char* path, StringView text, boo
 #endif
 }
 
+constexpr const char* defer_predef = "#define __STDC_DEFER_TS25755__ 1\n";
+
 Unit unit_from_source(const Options& opt, const char* path, const Vec<String>* dirs = nullptr, usize k = 0) {
     Unit u;
     StringView in(path);
@@ -2012,6 +2016,8 @@ Unit unit_from_source(const Options& opt, const char* path, const Vec<String>* d
     u.quote_count = opt.quote_count;
     Options::Lang lang = input_lang(opt, in, k);
     u.cxx = lang == Options::Lang::Cxx;
+    u.defer_ts = opt.defer_ts && lang == Options::Lang::C;
+    if (u.defer_ts) u.predefs.insert(0, defer_predef);
     if (lang >= Options::Lang::Asm)
         u.src = asm_as_c(lang == Options::Lang::Asm ? u.src
                                                     : asm_main_lines(asm_preprocess(opt, path, u.src, true), path));
@@ -2043,6 +2049,7 @@ String serialize_unit(const Unit& u) {
     put_field(out, "strict", u.strict_std ? "1" : "0");
     if (u.no_warnings) put_field(out, "nowarn", "1");
     if (u.cxx26) put_field(out, "cxx26", "1");
+    if (u.defer_ts) put_field(out, "defer-ts", "1");
     if (u.contracts) put_field(out, "contracts", std::to_string(u.contracts));
     for (const LinkFlagField& f : link_flag_fields)
         if (u.link.*f.flag != LinkFlags{}.*f.flag) put_field(out, f.key, u.link.*f.flag != f.inverted ? "1" : "0");
@@ -2082,6 +2089,7 @@ bool deserialize_unit(StringView in, Unit& u) {
         else if (key == "strict") u.strict_std = v == "1";
         else if (key == "nowarn") u.no_warnings = v == "1";
         else if (key == "cxx26") u.cxx26 = v == "1";
+        else if (key == "defer-ts") u.defer_ts = v == "1";
         else if (key == "contracts") u.contracts = u8(std::atoi(v.c_str()));
         else if (auto f = std::ranges::find(link_flag_fields, key, &LinkFlagField::key); f != std::end(link_flag_fields))
             u.link.*f->flag = (v == "1") != f->inverted;
@@ -2818,6 +2826,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     bool mixed = false;
     bool deferred = false;
     Vec<u8> unit_langs, unit_common, unit_contracts;
+    parse_setup.defer_ts.clear();
     String main_text;
     bool hygiene = false;
     bool every_header = false;
@@ -2855,6 +2864,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                 Ftl::fatal("'%s' and '%s' disagree on -fgnu89-inline: FTLC links all C units with one inline rule",
                            name(u), name(*first_c));
             unit_langs.push_back(u.cxx), unit_common.push_back(u.link.common), unit_contracts.push_back(u.contracts);
+            parse_setup.defer_ts.push_back(u.defer_ts);
             cxx |= u.cxx;
             opt.opt_level = max(opt.opt_level, u.opt_level);
             opt.isa |= pragma_program_isa(u.src, u.isa);
@@ -2903,6 +2913,8 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         if (warn_requested(Warn::Include)) main_text = src, hygiene = true;
         code_flags(opt);
         cxx = input_lang(opt, opt.input) == Options::Lang::Cxx;
+        parse_setup.defer_ts.push_back(opt.defer_ts && !cxx);
+        if (opt.defer_ts && !cxx) opt.predefs.insert(0, defer_predef);
         u64 macro_isa = pragma_target_isa(src, opt.isa);
         opt.isa &= macro_isa;
         if (opt.strict_ansi & (cxx ? 2 : 1)) opt.predefs.insert(0, "#define __STRICT_ANSI__ 1\n");
