@@ -302,15 +302,26 @@ class LinearScan {
             f32 limit = save_limit(iv);
             bool no_preserved = !(iv.allowed & ~cfg_.clobber_mask);
             if (iv.save_cost > 0 && iv.save_cost < limit && (no_preserved || iv.copies.empty()) && iv.parent < 0
-                && (no_preserved || limit - iv.save_cost >= 16))
+                && (no_preserved || limit - iv.save_cost >= 16 * save_unit()))
                 gain += limit - iv.save_cost;
         }
         for (i32 r = 0; r < 64; ++r)
             if ((crossing >> r & 1) && reg_cost[r] < preserved_cost) gain += preserved_cost - reg_cost[r];
-        if (gain < 1) return false;
+        bool spilled_gain = false;
+        if (cfg_.whole_costs) {
+            f32 lost = 0;
+            for (i32 v : spilled_)
+                if (ivs_[v].allowed & ~cfg_.clobber_mask) lost += loss_of(v);
+            spilled_gain = lost > 1, gain = max(gain, lost);
+        }
+        if (gain < save_unit()) return false;
         for (i32 v : order) {
             i32 r = reg_[v];
             if (r >= 0 && (crossing >> r & 1) && reg_cost[r] < preserved_cost) want_save_[v] = 1;
+            const LiveInterval& iv = ivs_[v];
+            if (spilled_gain && r >= 0 && (crossing >> r & 1) && iv.parent < 0 && iv.save_cost >= 0
+                && iv.save_cost * save_ratio < loss_of(v))
+                want_save_[v] = 1;
         }
         return true;
     }
@@ -376,6 +387,8 @@ class LinearScan {
     }
     static constexpr f32 split_fac = 0.5f;
     static constexpr f32 min_split_gain = 1.0f;
+    static constexpr f32 max_loss_ratio = 8.0f, save_ratio = 4.0f;
+    f32 save_unit() const { return cfg_.whole_costs ? 1.0f / 32 : 1.0f; }
     bool saving_ = false;
     bool wr_clean_ = false, ch_clean_ = false;
     bool cur_clobbered_ = false;
@@ -1028,6 +1041,9 @@ class LinearScan {
         }
     }
     Vec<i32> holders_;
+    f32 loss_of(i32 v) const {
+        return usize(v) >= base_n_ || ivs_[v].parent >= 0 ? split_fac * ivs_[v].weight : spill_cost_of(v);
+    }
     i32 evict(i32 cur, bool clobbered, RegMask fixed_blocked, i32 forced = -1) {
         f32 cost[64];
         for (f32& c : cost) c = 0;
@@ -1041,6 +1057,17 @@ class LinearScan {
             for (i8 r : cfg_.order)
                 if ((can >> r & 1) && (best < 0 || cost[r] < cost[best])) best = r;
         if (best < 0 || cost[best] >= weight_per_len_[cur]) return -1;
+        if (cfg_.whole_costs && cfg_.split) {
+            f32 loss[64];
+            for (f32& l : loss) l = 0;
+            for (i32 v : active_) loss[reg_[v]] += loss_of(v);
+            if (meets_inactive(cur))
+                for (i32 v : inactive_)
+                    if ((can >> reg_[v] & 1) && intersects(v, cur)) loss[reg_[v]] += loss_of(v);
+            for (i8 r : cfg_.order)
+                if ((can >> r & 1) && cost[r] < weight_per_len_[cur] && loss[r] < loss[best]) best = r;
+            if (loss[best] > max_loss_ratio * loss_of(cur)) return -1;
+        }
         Vec<i32> kept;
         auto drop = [&](Vec<i32>& set, bool need_intersect) {
             for (usize k = 0; k < set.size();) {

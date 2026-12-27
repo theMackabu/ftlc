@@ -5073,6 +5073,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
         return need;
     }
     static constexpr bool follow_outer_part = false;
+    static constexpr bool freq_weights = false;
     bool stack_params() const { return contains(param_reg_, NoReg); }
     bool frame_can_move() const { return omit_fp_ && has_calls_; }
 
