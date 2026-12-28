@@ -40,4 +40,9 @@ cmp "$dir/second/ftlc" "$dir/third/ftlc"
 "$dir/third/ftlc" -O0 tests/a64-immediate.c -o "$dir/check"
 "$dir/check"
 "$dir/third/ftlc" run tests/a64-immediate.c
+if [[ $target == a64-* ]]; then
+  "$dir/third/ftlc" -O0 tests/a64-volatile.c -o "$dir/check"
+  "$dir/check"
+  "$dir/third/ftlc" run tests/a64-volatile.c
+fi
 echo "$target bootstrap passed, stages 2 and 3 are identical"
