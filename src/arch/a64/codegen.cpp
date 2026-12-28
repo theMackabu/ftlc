@@ -152,8 +152,12 @@ class FuncGen : public FuncAlloc<FuncGen> {
             else if (reads_operands(s)) for_each_use_by(o, fn);
         }
     }
+    static bool volatile_load(const Inst* i) {
+        return is_asm(i, AsmOp::AtomicLoad) && (asm_arg(i) & asm_plain_access);
+    }
     static bool calls(const Inst* i) {
-        return i->op == Op::Call || i->op == Op::Syscall || (i->op == Op::MemCopy && i->imm >= 128);
+        if (i->op == Op::Syscall) return !volatile_load(i);
+        return i->op == Op::Call || (i->op == Op::MemCopy && i->imm >= 128);
     }
     static bool fixed_reg_op(Op op) { return op == Op::Call || op == Op::Syscall || op == Op::MemCopy; }
     RegMask allowed_regs(Ty t, const RegMask* cls) const {
@@ -1741,6 +1745,19 @@ class FuncGen : public FuncAlloc<FuncGen> {
         restore_after_call(i);
     }
 
+    static u32 access_size(i64 width) {
+        return width == 1 ? 0 : width == 2 ? 1 : width == 4 ? 2 : 3;
+    }
+    // A volatile load must execute even when its result is unused. It needs
+    // no fixed argument registers and clobbers only its destination.
+    void load_volatile(Inst* i) {
+        u32 addr = Rn(i->ops[1], S1);
+        u32 size = access_size(asm_arg(i) & ~i64{asm_plain_access});
+        bool fp = is_fp(i->ty);
+        u32 d = D(i, fp ? FS0 : S0);
+        a_.ins(ldst_uimm(size, 1, fp, d, addr, 0));
+        done(i, d);
+    }
     void asm_op(Inst* i) {
         AsmOp k = asm_kind(i);
         i64 arg = asm_arg(i);
@@ -1760,9 +1777,9 @@ class FuncGen : public FuncAlloc<FuncGen> {
             a_.ins(svc0());
             return asm_result(i);
         }
-        bool plain = (k == AsmOp::AtomicLoad || k == AsmOp::AtomicStore) && (arg & asm_plain_access);
+        bool plain = k == AsmOp::AtomicStore && (arg & asm_plain_access);
         if (plain) arg &= ~i64{asm_plain_access};
-        u32 size = arg == 1 ? 0 : arg == 2 ? 1 : arg == 4 ? 2 : 3;
+        u32 size = access_size(arg);
         switch (k) {
             case AsmOp::Pause: a_.ins(yield()); break;
             case AsmOp::Trap: a_.ins(brk0() | 1000u << 5); break;
@@ -1773,7 +1790,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
             case AsmOp::FrameAddr: a_.ins(mov_sp(X0, FP)); break;
             case AsmOp::ThreadPtr: target_os_macos ? thread_ptr(X0, S1) : a_.ins(mrs_tpidr(X0)); break;
             case AsmOp::ReturnAddr: a_.ins(ldst_uimm(3, 1, false, X0, FP, 8)); break;
-            case AsmOp::AtomicLoad: a_.ins(plain ? ldst_uimm(size, 1, false, X0, 1, 0) : ldar(size, X0, 1)); break;
+            case AsmOp::AtomicLoad: a_.ins(ldar(size, X0, 1)); break;
             case AsmOp::AtomicStore: a_.ins(plain ? ldst_uimm(size, 0, false, 2, 1, 0) : stlr(size, 2, 1)); break;
             case AsmOp::AtomicXchg: a_.ins(swpal(size, 2, X0, 1)); break;
             case AsmOp::AtomicXadd: a_.ins(ldopal(LdOp::Add, size, 2, X0, 1)); break;
@@ -1914,6 +1931,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 return;
             case Op::Call: call(i); return;
             case Op::Syscall:
+                if (volatile_load(i)) return load_volatile(i);
                 save_before_call(i);
                 asm_op(i);
                 return restore_after_call(i);
